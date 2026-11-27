@@ -104,6 +104,8 @@ pub(super) struct DesktopImportState {
     progress: DesktopImportProgress,
     error: Option<String>,
     report: Option<DesktopImportReport>,
+    /// Section help is collapsed behind the question-mark button by default.
+    pub(super) help_open: bool,
     scan_task: Option<Task<()>>,
     import_task: Option<Task<()>>,
 }
@@ -555,6 +557,25 @@ impl RuskerApp {
         });
     }
 
+    /// Import notes shown in the question-mark popover next to the section title.
+    pub(super) fn render_desktop_import_help(&self, cx: &gpui_kit::App) -> gpui_kit::Stateful<Div> {
+        div()
+            .id("desktop-import-help-content")
+            .w(px(480.))
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(muted(t!("desktop_import.intro"), cx))
+            .child(callout(
+                CalloutKind::Warning,
+                t!("desktop_import.callout.title"),
+                muted(t!("desktop_import.callout.body"), cx),
+                cx,
+            ))
+    }
+
     pub(super) fn render_desktop_import(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.desktop_import;
         let scan_blocked = self.engine.is_none() || self.desktop_import_conflict();
@@ -578,7 +599,6 @@ impl RuskerApp {
             .flex()
             .flex_col()
             .gap_4()
-            .child(muted(t!("desktop_import.intro"), cx))
             .child(div().flex().flex_wrap().items_center().gap_3()
                 .child(muted(t!("desktop_import.source_label"), cx))
                 .children([DesktopImportSource::DockerDesktop, DesktopImportSource::RancherDesktop].into_iter().enumerate().map(|(index, source)| {
@@ -589,12 +609,6 @@ impl RuskerApp {
                         .on_click(cx.listener(move |this, _, _, cx| this.select_desktop_source(source, cx)))
                 })))
             .child(muted(desktop_source_hint(state.source), cx))
-            .child(callout(
-                CalloutKind::Warning,
-                t!("desktop_import.callout.title"),
-                muted(t!("desktop_import.callout.body"), cx),
-                cx,
-            ))
             .child(div().flex().flex_wrap().items_center().gap_3()
                 .child(button("scan-desktop-containers")
                     .outline()
