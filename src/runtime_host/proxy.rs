@@ -9,7 +9,7 @@ use std::{io, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, ReadHalf},
     net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
-    sync::Mutex,
+    sync::{Mutex, RwLock},
 };
 
 use super::{
@@ -78,7 +78,7 @@ impl Transport {
 /// first instance (for example another Rusker instance already owns the pipe)
 /// is reported through the host's proxy status instead of silently retrying
 /// forever.
-pub(super) async fn serve(host: Arc<WslHost>, lock: Arc<Mutex<()>>) {
+pub(super) async fn serve(host: Arc<WslHost>, lock: Arc<RwLock<()>>) {
     let status = host.proxy_status();
     let mut server = match create(true) {
         Ok(server) => server,
@@ -161,7 +161,7 @@ fn create(first: bool) -> io::Result<NamedPipeServer> {
 async fn relay(
     pipe: NamedPipeServer,
     host: &Arc<WslHost>,
-    lock: &Mutex<()>,
+    lock: &RwLock<()>,
     transport: &Transport,
 ) -> io::Result<()> {
     let _span = crate::diagnostics::PerfSpan::new("docker_api.pipe_relay");
@@ -169,8 +169,8 @@ async fn relay(
     // Counted for the whole connection so Resource Saver never stops an
     // engine that a client (pull, logs -f, attach…) is still talking to.
     let _connection = saver.track_connection();
-    // Always join the lifecycle lock, including when a supervisor exists:
-    // its daemon may still be starting or frozen by Resource Saver.
+    // Join lifecycle transitions without blocking on concurrent read-only
+    // probes (`snapshot`, `read_daemon_config`, idle checks).
     wake(host, lock).await?;
     let stream = transport.connect(host).await?;
     let (mut stdout, stdin) = tokio::io::split(stream);
@@ -190,12 +190,29 @@ async fn relay(
 
 /// Hold the original connection until the engine is ready. Do not retry or
 /// replay mutations: no request bytes have been forwarded yet.
-async fn wake(host: &WslHost, lock: &Mutex<()>) -> io::Result<()> {
-    let guard = {
+///
+/// Fast path: when the engine is already running and not paused, a shared read
+/// lock suffices, so read-only host probes never stall Docker API traffic.
+/// Only resuming Resource Saver or recovering a lost engine upgrades to the
+/// exclusive write lock (re-checking state after acquiring it).
+async fn wake(host: &WslHost, lock: &RwLock<()>) -> io::Result<()> {
+    {
         let _span = crate::diagnostics::PerfSpan::new("docker_api.wake_lock");
-        lock.lock().await
+        let _read = lock.read().await;
+        if !host.resource_saver().is_active() && !host.engine_lost() {
+            if host.session_running() {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                t!("runtime_host.error.engine_stopped_manually").into_owned(),
+            ));
+        }
+    }
+    let _guard = {
+        let _span = crate::diagnostics::PerfSpan::new("docker_api.wake_write_lock");
+        lock.write().await
     };
-    let _guard = guard;
     let _span = crate::diagnostics::PerfSpan::new("docker_api.wake");
     let result = if host.resource_saver().is_active() {
         host.resume_resource_saver().await
@@ -234,6 +251,40 @@ mod transport_tests;
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn wake_fast_path_does_not_block_on_read_locks_but_waits_for_writes() {
+        let host = WslHost::discover().unwrap();
+        let lock = Arc::new(RwLock::new(()));
+
+        // While a read-only probe (snapshot / read_daemon_config / idle check)
+        // holds the read lock, wake completes immediately without stalling.
+        let read_guard = lock.read().await;
+        let error = tokio::time::timeout(Duration::from_millis(200), wake(&host, &lock))
+            .await
+            .expect("wake must not block on read-only probes")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+        drop(read_guard);
+
+        // While a lifecycle mutation holds the write lock, wake waits until it
+        // completes rather than racing the transition.
+        let write_guard = lock.write().await;
+        let waiting = {
+            let host = host.clone();
+            let lock = lock.clone();
+            tokio::spawn(async move { wake(&host, &lock).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(write_guard);
+        let error = tokio::time::timeout(Duration::from_millis(200), waiting)
+            .await
+            .expect("wake must proceed once write lock is released")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
 
     /// Explicit opt-in only. Does not bind the shared Windows pipe, change
     /// containers, start/stop dockerd, or exercise wake/install lifecycle.

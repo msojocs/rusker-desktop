@@ -4,6 +4,8 @@ mod docker_api_transport;
 mod engine_proxy;
 mod http_proxy;
 mod lan_forward;
+#[cfg(any(windows, test))]
+mod mux_frame;
 mod path_translation;
 pub(crate) use path_translation::to_wsl_path;
 #[cfg(windows)]
@@ -19,7 +21,7 @@ use std::{
 };
 
 use thiserror::Error;
-use tokio::{runtime::Runtime, sync::Mutex, task::JoinHandle};
+use tokio::{runtime::Runtime, sync::RwLock, task::JoinHandle};
 
 pub use engine_proxy::{ENGINE_PROXY_PORT, ENGINE_PROXY_URL};
 pub use lan_forward::{LanForwardState, Protocol as ForwardProtocol};
@@ -61,7 +63,10 @@ pub type ApplyIntegrationsOutcome = (RuntimeHostSnapshot, BTreeMap<String, bool>
 pub struct RuntimeHostService {
     runtime: Arc<Runtime>,
     host: Arc<wsl::WslHost>,
-    operation_lock: Arc<Mutex<()>>,
+    /// Shared across read-only probes / proxy fast-path (`read`) and exclusive
+    /// lifecycle mutations (`write`), so Settings probes and idle checks never
+    /// stall active Docker API connections.
+    operation_lock: Arc<RwLock<()>>,
 }
 
 impl RuntimeHostService {
@@ -75,7 +80,7 @@ impl RuntimeHostService {
                 source,
             })?;
         let host = Arc::new(wsl::WslHost::discover()?);
-        let operation_lock = Arc::new(Mutex::new(()));
+        let operation_lock = Arc::new(RwLock::new(()));
         #[cfg(windows)]
         {
             runtime.spawn(proxy::serve(host.clone(), operation_lock.clone()));
@@ -98,7 +103,7 @@ impl RuntimeHostService {
             let host = self.host.clone();
             let lock = self.operation_lock.clone();
             self.spawn(async move {
-                let _guard = lock.lock().await;
+                let _guard = lock.write().await;
                 if let Err(error) = host.resume_resource_saver().await {
                     host.proxy_status().set_error(error.to_string());
                 }
@@ -152,7 +157,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             let warnings = host.move_disk(Path::new(&target)).await?;
             let mut snapshot = host.snapshot(&integrations).await?;
             snapshot.warnings.extend(warnings);
@@ -193,7 +198,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             let outcome = host
                 .apply_engine_config(&proxy, &network, daemon_config.as_deref())
                 .await?;
@@ -207,7 +212,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.read().await;
             host.read_daemon_config().await
         })
     }
@@ -221,7 +226,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             host.startup(&integrations).await
         })
     }
@@ -234,7 +239,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.runtime.block_on(async move {
-            let Ok(_guard) = lock.try_lock() else {
+            let Ok(_guard) = lock.try_write() else {
                 return;
             };
             let _ = tokio::time::timeout(limit, host.shutdown()).await;
@@ -249,7 +254,7 @@ impl RuntimeHostService {
         let lock = self.operation_lock.clone();
         self.spawn(async move {
             let _ = tokio::time::timeout(limit, async move {
-                let _guard = lock.lock().await;
+                let _guard = lock.write().await;
                 host.shutdown().await
             })
             .await;
@@ -263,7 +268,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.read().await;
             host.snapshot(&integrations).await
         })
     }
@@ -275,7 +280,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             host.install().await?;
             host.snapshot_after_integration(&integrations).await
         })
@@ -288,7 +293,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             host.start().await?;
             host.snapshot_after_integration(&integrations).await
         })
@@ -301,7 +306,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             host.stop().await?;
             host.snapshot(&integrations).await
         })
@@ -316,7 +321,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             host.set_integration(&distribution, enabled).await?;
             host.resource_saver().set_integrations(&integrations);
             host.snapshot(&integrations).await
@@ -334,7 +339,7 @@ impl RuntimeHostService {
         let host = self.host.clone();
         let lock = self.operation_lock.clone();
         self.spawn(async move {
-            let _guard = lock.lock().await;
+            let _guard = lock.write().await;
             let mut effective = integrations;
             let mut failures = Vec::new();
             for (distribution, enabled) in changes {
@@ -380,7 +385,7 @@ const MAX_RECOVERY_ATTEMPTS: u32 = 3;
 /// that is restarting the engine itself; backs off between failed attempts
 /// and gives up after [`MAX_RECOVERY_ATTEMPTS`].
 #[cfg(windows)]
-async fn engine_watchdog(host: Arc<wsl::WslHost>, lock: Arc<Mutex<()>>) {
+async fn engine_watchdog(host: Arc<wsl::WslHost>, lock: Arc<RwLock<()>>) {
     let mut attempt = 0u32;
     loop {
         tokio::time::sleep(WATCHDOG_POLL * 2u32.pow(attempt)).await;
@@ -388,7 +393,7 @@ async fn engine_watchdog(host: Arc<wsl::WslHost>, lock: Arc<Mutex<()>>) {
             attempt = 0;
             continue;
         }
-        let _guard = lock.lock().await;
+        let _guard = lock.write().await;
         if !host.engine_lost() {
             attempt = 0;
             continue;
@@ -417,11 +422,11 @@ async fn engine_watchdog(host: Arc<wsl::WslHost>, lock: Arc<Mutex<()>>) {
 const RESOURCE_SAVER_POLL: Duration = Duration::from_secs(10);
 
 /// Enters Resource Saver once the engine has had no running containers and
-/// no Windows pipe clients for the configured threshold. Skips a sample
-/// whenever another operation holds the lock, so it never interrupts an
-/// install, restart or user-initiated stop.
+/// no Windows pipe clients for the configured threshold. Routine container
+/// checks take only a shared read lock so they never stall Docker API proxy
+/// connections; only entering or leaving Resource Saver takes the write lock.
 #[cfg(windows)]
-async fn resource_saver_monitor(host: Arc<wsl::WslHost>, lock: Arc<Mutex<()>>) {
+async fn resource_saver_monitor(host: Arc<wsl::WslHost>, lock: Arc<RwLock<()>>) {
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
         tokio::time::sleep(RESOURCE_SAVER_POLL).await;
@@ -434,25 +439,45 @@ async fn resource_saver_monitor(host: Arc<wsl::WslHost>, lock: Arc<Mutex<()>>) {
             idle_since = None;
             continue;
         }
-        let Ok(_guard) = lock.try_lock() else {
-            idle_since = None;
-            continue;
-        };
         if needs_resume {
-            if let Err(error) = host.resume_resource_saver().await {
-                host.proxy_status().set_error(error.to_string());
+            let Ok(_guard) = lock.try_write() else {
+                idle_since = None;
+                continue;
+            };
+            if saver.is_active() && !saver.can_pause() {
+                if let Err(error) = host.resume_resource_saver().await {
+                    host.proxy_status().set_error(error.to_string());
+                }
             }
             idle_since = None;
             continue;
         }
-        if !matches!(host.running_containers().await, Ok(0)) {
+        let idle = {
+            let Ok(_read) = lock.try_read() else {
+                idle_since = None;
+                continue;
+            };
+            matches!(host.running_containers().await, Ok(0))
+        };
+        if !idle {
             idle_since = None;
             continue;
         }
         let since = *idle_since.get_or_insert_with(std::time::Instant::now);
         if since.elapsed() >= saver.threshold() && saver.connections() == 0 {
-            if let Err(error) = host.enter_resource_saver().await {
-                host.proxy_status().set_error(error.to_string());
+            let Ok(_write) = lock.try_write() else {
+                idle_since = None;
+                continue;
+            };
+            if saver.can_pause()
+                && !saver.is_active()
+                && saver.connections() == 0
+                && host.session_running()
+                && matches!(host.running_containers().await, Ok(0))
+            {
+                if let Err(error) = host.enter_resource_saver().await {
+                    host.proxy_status().set_error(error.to_string());
+                }
             }
             idle_since = None;
         }

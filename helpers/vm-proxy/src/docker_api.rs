@@ -11,9 +11,8 @@ use std::{
     time::Duration,
 };
 
-use super::{send, signal, CLOSE, CREDIT, DATA, EOF, HEADER_LEN, MAX_PAYLOAD, OPEN, READY};
+use super::{send, signal, CLOSE, CREDIT, DATA, EOF, HEADER_LEN, MAX_PAYLOAD, OPEN, READY, WINDOW};
 
-const WINDOW: usize = 8;
 type Registry = Arc<Mutex<HashMap<u32, Arc<Connection>>>>;
 
 enum Input {

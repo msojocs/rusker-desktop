@@ -5,14 +5,18 @@
 //! WSL2 VM and multiplexes every accepted connection over stdin/stdout, which
 //! the Windows backend holds through a `wsl.exe` session. Frames are
 //! `kind: u8, id: u32 BE, len: u32 BE, payload` (see
-//! `src/runtime_host/engine_proxy.rs` in the main crate):
+//! `src/runtime_host/mux_frame.rs` in the main crate):
 //!
 //! - VM -> Windows: `READY` once listening, `OPEN` per accepted connection,
-//!   `DATA`, `EOF` (the client half-closed), `CLOSE` (the socket failed).
-//! - Windows -> VM: `DATA`, `EOF` (half-close towards the client), `CLOSE`.
+//!   `DATA`, `EOF` (the client half-closed), `CLOSE` (the socket failed or both
+//!   directions ended), `CREDIT` (one per consumed inbound `DATA` frame).
+//! - Windows -> VM: `DATA`, `EOF` (half-close towards the client), `CLOSE`,
+//!   `CREDIT` (one per consumed outbound `DATA` frame).
 //!
-//! One thread per connection with blocking I/O; reads go straight into the
-//! frame buffer. Exits when stdin closes, i.e. when the backend goes away.
+//! Both HTTP proxy mode and `--docker-api` mode use a bounded `WINDOW`-frame
+//! credit window in each direction and dedicated per-connection reader/writer
+//! threads, so a slow socket never blocks the shared frame dispatcher. Exits
+//! when stdin closes, i.e. when the backend goes away.
 
 mod docker_api;
 
@@ -24,7 +28,7 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     os::fd::FromRawFd,
     process,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{mpsc, Arc, Condvar, Mutex, OnceLock},
     thread,
     time::Duration,
 };
@@ -34,15 +38,35 @@ const DATA: u8 = 2;
 const EOF: u8 = 3;
 const CLOSE: u8 = 4;
 const READY: u8 = 5;
-// Docker API mode only: one credit per consumed DATA frame, eight initially.
+// One credit per consumed DATA frame, WINDOW initially in each direction.
 const CREDIT: u8 = 6;
 const HEADER_LEN: usize = 9;
 const MAX_PAYLOAD: usize = 256 * 1024;
+const WINDOW: usize = 8;
 const PIDFILE: &str = "/run/rusker-vm-proxy.pid";
 /// In every command line of this program; identifies a stale instance.
 const NAME: &str = "rusker-vm-proxy";
 
-type Connections = Mutex<HashMap<u32, Arc<TcpStream>>>;
+enum Inbound {
+    Data(Vec<u8>),
+    Eof,
+}
+
+struct ProxyState {
+    stream: TcpStream,
+    closed: bool,
+    read_eof: bool,
+    write_eof: bool,
+    credits: usize,
+}
+
+struct ProxyConnection {
+    state: Mutex<ProxyState>,
+    credit: Condvar,
+    input: mpsc::SyncSender<Inbound>,
+}
+
+type Connections = Mutex<HashMap<u32, Arc<ProxyConnection>>>;
 
 fn connections() -> &'static Connections {
     static CONNECTIONS: OnceLock<Connections> = OnceLock::new();
@@ -74,46 +98,109 @@ fn signal(kind: u8, id: u32) {
     send(&mut [0u8; HEADER_LEN], kind, id);
 }
 
-/// Forgets a connection and closes its socket. Returns whether it was
-/// still known (so the caller tells Windows exactly once).
-fn drop_connection(id: u32) -> bool {
+/// Forgets a connection, closes its socket, wakes any blocked credit waiter,
+/// and notifies Windows exactly once.
+fn drop_connection(id: u32) {
     let removed = connections()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&id);
-    match removed {
-        Some(stream) => {
-            let _ = stream.shutdown(Shutdown::Both);
-            true
-        }
-        None => false,
+    if let Some(connection) = removed {
+        let mut state = connection.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        let _ = state.stream.shutdown(Shutdown::Both);
+        connection.credit.notify_all();
+        signal(CLOSE, id);
     }
 }
 
-fn known(id: u32) -> bool {
-    connections()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains_key(&id)
+fn half_closed(id: u32, connection: &ProxyConnection, read: bool) {
+    let both = {
+        let mut state = connection.state.lock().unwrap_or_else(|p| p.into_inner());
+        if read {
+            state.read_eof = true;
+        } else {
+            state.write_eof = true;
+        }
+        state.read_eof && state.write_eof
+    };
+    if both {
+        drop_connection(id);
+    }
 }
 
-/// Client -> Windows for one connection.
-fn pump(id: u32, stream: Arc<TcpStream>) {
+/// Client -> Windows for one connection, bounded by the peer's credit window.
+fn pump_read(id: u32, mut reader: TcpStream, connection: Arc<ProxyConnection>) {
     let mut frame = vec![0u8; HEADER_LEN + MAX_PAYLOAD];
     loop {
-        match (&*stream).read(&mut frame[HEADER_LEN..]) {
+        {
+            let mut state = connection.state.lock().unwrap_or_else(|p| p.into_inner());
+            while state.credits == 0 && !state.closed {
+                state = connection
+                    .credit
+                    .wait(state)
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+            if state.closed {
+                return;
+            }
+            state.credits -= 1;
+        }
+        match reader.read(&mut frame[HEADER_LEN..]) {
             Ok(0) => {
-                if known(id) {
-                    signal(EOF, id);
-                }
+                signal(EOF, id);
+                half_closed(id, &connection, true);
                 return;
             }
             Ok(read) => send(&mut frame[..HEADER_LEN + read], DATA, id),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                let mut state = connection.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.credits += 1;
+            }
             Err(_) => {
-                if drop_connection(id) {
-                    signal(CLOSE, id);
+                drop_connection(id);
+                return;
+            }
+        }
+    }
+}
+
+/// Windows -> Client for one connection; runs on its own thread so a stalled
+/// client socket never blocks the stdin frame dispatcher.
+fn pump_write(
+    id: u32,
+    mut writer: TcpStream,
+    connection: Arc<ProxyConnection>,
+    rx: mpsc::Receiver<Inbound>,
+) {
+    loop {
+        if connection
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .closed
+        {
+            return;
+        }
+        let message = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(message) => message,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return,
+        };
+        match message {
+            Inbound::Data(data) => {
+                if writer.write_all(&data).is_err() {
+                    drop_connection(id);
+                    return;
                 }
+                signal(CREDIT, id);
+            }
+            Inbound::Eof => {
+                if writer.shutdown(Shutdown::Write).is_err() {
+                    drop_connection(id);
+                    return;
+                }
+                half_closed(id, &connection, false);
                 return;
             }
         }
@@ -131,16 +218,40 @@ fn accept(listener: TcpListener) {
             }
         };
         let _ = stream.set_nodelay(true);
-        let id = next_id;
-        next_id = next_id.checked_add(1).unwrap_or(1);
-        let stream = Arc::new(stream);
-        connections()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(id, stream.clone());
-        // OPEN goes out before the pump can send DATA for this id.
+        let (Ok(reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        };
+        let (tx, rx) = mpsc::sync_channel(WINDOW + 1); // DATA window plus EOF
+        let connection = Arc::new(ProxyConnection {
+            state: Mutex::new(ProxyState {
+                stream,
+                closed: false,
+                read_eof: false,
+                write_eof: false,
+                credits: WINDOW,
+            }),
+            credit: Condvar::new(),
+            input: tx,
+        });
+        let id = {
+            let mut entries = connections().lock().unwrap_or_else(|p| p.into_inner());
+            let mut id = next_id;
+            while id == 0 || entries.contains_key(&id) {
+                id = id.wrapping_add(1);
+            }
+            next_id = id.wrapping_add(1);
+            if next_id == 0 {
+                next_id = 1;
+            }
+            entries.insert(id, connection.clone());
+            id
+        };
+        // OPEN goes out before either worker can emit DATA/CREDIT/CLOSE.
         signal(OPEN, id);
-        thread::spawn(move || pump(id, stream));
+        let reader_conn = connection.clone();
+        thread::spawn(move || pump_read(id, reader, reader_conn));
+        thread::spawn(move || pump_write(id, writer, connection, rx));
     }
 }
 
@@ -219,7 +330,6 @@ fn main() {
     let stdin = ManuallyDrop::new(unsafe { File::from_raw_fd(0) });
     let mut input = BufReader::with_capacity(HEADER_LEN + MAX_PAYLOAD, &*stdin);
     let mut header = [0u8; HEADER_LEN];
-    let mut payload = vec![0u8; MAX_PAYLOAD];
     loop {
         if input.read_exact(&mut header).is_err() {
             process::exit(0);
@@ -227,32 +337,47 @@ fn main() {
         let kind = header[0];
         let id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
         let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
-        if len > MAX_PAYLOAD {
-            eprintln!("帧过大：{len}");
+        if len > MAX_PAYLOAD
+            || id == 0
+            || !matches!(kind, DATA | EOF | CLOSE | CREDIT)
+            || (kind != DATA && len != 0)
+        {
+            eprintln!("非法代理帧：kind={kind} id={id} len={len}");
             process::exit(1);
         }
-        if input.read_exact(&mut payload[..len]).is_err() {
+        let mut payload = vec![0u8; len];
+        if input.read_exact(&mut payload).is_err() {
             process::exit(0);
         }
         if kind == CLOSE {
             drop_connection(id);
             continue;
         }
-        let stream = connections()
+        let connection = connections()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&id)
             .cloned();
-        let Some(stream) = stream else {
+        let Some(connection) = connection else {
             continue;
         };
-        let result = match kind {
-            DATA => (&*stream).write_all(&payload[..len]),
-            EOF => stream.shutdown(Shutdown::Write),
-            _ => Ok(()),
-        };
-        if result.is_err() && drop_connection(id) {
-            signal(CLOSE, id);
+        if kind == CREDIT {
+            let mut state = connection.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.credits >= WINDOW {
+                eprintln!("代理流 {id} 超出流控窗口");
+                process::exit(1);
+            }
+            state.credits += 1;
+            connection.credit.notify_one();
+        } else {
+            let message = if kind == DATA {
+                Inbound::Data(payload)
+            } else {
+                Inbound::Eof
+            };
+            if connection.input.try_send(message).is_err() {
+                drop_connection(id);
+            }
         }
     }
 }

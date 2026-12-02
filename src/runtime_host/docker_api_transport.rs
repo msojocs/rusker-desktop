@@ -14,14 +14,10 @@ use tokio::{
     sync::{mpsc, oneshot, watch, Semaphore},
 };
 
-const OPEN: u8 = 1;
-const DATA: u8 = 2;
-const EOF: u8 = 3;
-const CLOSE: u8 = 4;
-const READY: u8 = 5;
-const CREDIT: u8 = 6;
-const MAX_PAYLOAD: usize = 256 * 1024;
-const WINDOW: usize = 8;
+use super::mux_frame::{
+    encode_frame as frame, read_frame, CLOSE, CREDIT, DATA, EOF, MAX_PAYLOAD, OPEN, READY, WINDOW,
+};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum Inbound {
@@ -78,34 +74,6 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
-}
-fn frame(kind: u8, id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut result = Vec::with_capacity(9 + payload.len());
-    result.push(kind);
-    result.extend_from_slice(&id.to_be_bytes());
-    result.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    result.extend_from_slice(payload);
-    result
-}
-async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, u32, Vec<u8>)> {
-    let mut header = [0; 9];
-    reader.read_exact(&mut header).await?;
-    let kind = header[0];
-    let id = u32::from_be_bytes(header[1..5].try_into().unwrap());
-    let len = u32::from_be_bytes(header[5..9].try_into().unwrap()) as usize;
-    if len > MAX_PAYLOAD
-        || !matches!(kind, OPEN | DATA | EOF | CLOSE | READY | CREDIT)
-        || (kind != DATA && len != 0)
-        || ((kind == READY) != (id == 0))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid Docker API frame",
-        ));
-    }
-    let mut payload = vec![0; len];
-    reader.read_exact(&mut payload).await?;
-    Ok((kind, id, payload))
 }
 impl Session {
     pub(super) fn is_closed(&self) -> bool {

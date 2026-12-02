@@ -14,6 +14,29 @@ use rusker_desktop::{
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatsTick {
+    Stop,
+    Skip,
+    Sample(u64, u64),
+}
+
+fn should_sample_container_stats(
+    connected: bool,
+    quitting: bool,
+    in_transition: bool,
+    runtime_busy: bool,
+    resource_saver_active: bool,
+    has_running_containers: bool,
+) -> bool {
+    connected
+        && !quitting
+        && !in_transition
+        && !runtime_busy
+        && !resource_saver_active
+        && has_running_containers
+}
+
 /// Independent of the selected container/page. Only the backend cache expires.
 #[derive(Default)]
 pub(super) struct ContainerStatsState {
@@ -678,6 +701,18 @@ impl RuskerApp {
         self.container_stats
             .cache
             .reconcile(containers, Instant::now());
+        if !containers.iter().any(ContainerSummary::is_running) {
+            // Stop background stats polling as soon as no containers are running
+            // so the idle named pipe closes and Resource Saver can pause.
+            self.container_stats.task = None;
+        }
+    }
+
+    fn has_running_containers(&self) -> bool {
+        self.snapshot
+            .containers
+            .iter()
+            .any(ContainerSummary::is_running)
     }
 
     fn stats_view_open(&self) -> bool {
@@ -687,15 +722,18 @@ impl RuskerApp {
     }
 
     fn can_sample_container_stats(&self) -> bool {
-        self.connected
-            && !self.quitting
-            && self.engine_transition.is_none()
-            && self.runtime_busy.is_none()
-            && !self.resource_saver_active()
+        should_sample_container_stats(
+            self.connected,
+            self.quitting,
+            self.engine_transition.is_some(),
+            self.runtime_busy.is_some(),
+            self.resource_saver_active(),
+            self.has_running_containers(),
+        )
     }
 
     fn start_background_container_stats(&mut self, cx: &mut Context<Self>) {
-        if self.container_stats.task.is_some() {
+        if self.container_stats.task.is_some() || !self.has_running_containers() {
             return;
         }
         let Some(engine) = self.engine.clone() else {
@@ -703,25 +741,32 @@ impl RuskerApp {
         };
         self.container_stats.task = Some(cx.spawn(async move |this, cx| loop {
             let started = Instant::now();
-            let revision = match this.update(cx, |this, _| {
+            let tick = match this.update(cx, |this, _| {
                 this.container_stats.cache.prune(started);
+                if !this.has_running_containers() {
+                    this.container_stats.cache.interrupt_all();
+                    this.container_stats.task = None;
+                    return StatsTick::Stop;
+                }
                 if this.can_sample_container_stats() {
-                    Some((
+                    StatsTick::Sample(
                         this.container_stats.revision.current(),
                         this.refresh_revision.current(),
-                    ))
+                    )
                 } else {
                     this.container_stats.cache.interrupt_all();
-                    None
+                    StatsTick::Skip
                 }
             }) {
-                Ok(revision) => revision,
+                Ok(tick) => tick,
                 Err(_) => return,
             };
-            if let Some((revision, refresh_revision)) = revision {
-                let result = await_engine(engine.sample_container_stats()).await;
-                if this
-                    .update(cx, |this, cx| {
+            match tick {
+                StatsTick::Stop => return,
+                StatsTick::Skip => {}
+                StatsTick::Sample(revision, refresh_revision) => {
+                    let result = await_engine(engine.sample_container_stats()).await;
+                    let Ok(should_stop) = this.update(cx, |this, cx| {
                         // A mutation/refresh/lifecycle transition won the race. Do not let
                         // an old list or delayed sample resurrect a removed/stopped container.
                         if !this.container_stats.revision.is_current(revision)
@@ -729,9 +774,14 @@ impl RuskerApp {
                             || !this.can_sample_container_stats()
                         {
                             this.container_stats.cache.interrupt_all();
-                            return;
+                            let stop = !this.has_running_containers();
+                            if stop {
+                                this.container_stats.task = None;
+                            }
+                            return stop;
                         }
                         let open = this.stats_view_open();
+                        let mut changed = false;
                         match result {
                             Ok(batch) => {
                                 if this.snapshot.containers != batch.containers {
@@ -739,6 +789,7 @@ impl RuskerApp {
                                     snapshot.containers = batch.containers;
                                     this.apply_snapshot(snapshot, cx);
                                     this.sync_container_tools(cx);
+                                    changed = true;
                                 } else {
                                     this.container_stats
                                         .cache
@@ -753,6 +804,7 @@ impl RuskerApp {
                                                 sample.at,
                                                 sample.timestamp,
                                             ) {
+                                                changed = true;
                                                 if open
                                                     && this.container_navigation.container()
                                                         == Some(&id)
@@ -766,6 +818,7 @@ impl RuskerApp {
                                         }
                                         Err(error) => {
                                             this.container_stats.cache.fail(&id, error.to_string());
+                                            changed = true;
                                             if open
                                                 && this.container_navigation.container()
                                                     == Some(&id)
@@ -786,14 +839,24 @@ impl RuskerApp {
                                 this.container_stats.cache.interrupt_all();
                                 if open {
                                     this.container_tools.stats_error = Some(error.to_string());
+                                    changed = true;
                                 }
                             }
                         }
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    return;
+                        let stop = !this.has_running_containers();
+                        if stop {
+                            this.container_stats.task = None;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                        stop
+                    }) else {
+                        return;
+                    };
+                    if should_stop {
+                        return;
+                    }
                 }
             }
             // Fixed start-to-start cadence, not ten seconds after request completion.
@@ -1352,6 +1415,33 @@ mod tests {
             106,
         );
         assert!(!history.samples[3].connected);
+    }
+
+    #[test]
+    fn stats_sampling_requires_running_containers_and_active_engine() {
+        assert!(super::should_sample_container_stats(
+            true, false, false, false, false, true
+        ));
+        // Zero running containers must not poll the engine, otherwise the
+        // idle named pipe keeps Resource Saver from ever pausing.
+        assert!(!super::should_sample_container_stats(
+            true, false, false, false, false, false
+        ));
+        assert!(!super::should_sample_container_stats(
+            false, false, false, false, false, true
+        ));
+        assert!(!super::should_sample_container_stats(
+            true, true, false, false, false, true
+        ));
+        assert!(!super::should_sample_container_stats(
+            true, false, true, false, false, true
+        ));
+        assert!(!super::should_sample_container_stats(
+            true, false, false, true, false, true
+        ));
+        assert!(!super::should_sample_container_stats(
+            true, false, false, false, true, true
+        ));
     }
 
     #[test]

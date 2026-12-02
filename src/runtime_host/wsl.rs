@@ -2480,7 +2480,7 @@ mod tests {
                 for _ in 0..3 {
                     host.resource_saver().configure(&ResourceSaverSettings { enabled: true, threshold_secs: 30 });
                     {
-                        let _guard = service.operation_lock.lock().await;
+                        let _guard = service.operation_lock.write().await;
                         host.enter_resource_saver().await?;
                     }
                     assert!(service.resource_saver_active());
@@ -2505,7 +2505,7 @@ mod tests {
                 }
                 // Disabling Resource Saver must actively resume it.
                 {
-                    let _guard = service.operation_lock.lock().await;
+                    let _guard = service.operation_lock.write().await;
                     host.enter_resource_saver().await?;
                 }
                 service.set_resource_saver(&ResourceSaverSettings { enabled: false, threshold_secs: 30 });

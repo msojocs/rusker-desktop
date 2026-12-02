@@ -34,27 +34,16 @@ use serde_json::{Map, Value};
 
 use crate::settings::{DockerProxySettings, ResolvedProxy};
 
+#[cfg(any(windows, test))]
+use super::mux_frame::{
+    encode_frame as frame, read_frame, CLOSE, CREDIT, DATA, EOF, MAX_PAYLOAD, OPEN, READY, WINDOW,
+};
+
 /// In-VM port of the relay. Below Linux's ephemeral range (32768+), so
 /// outgoing connections never hold it.
 pub const ENGINE_PROXY_PORT: u16 = 23128;
 /// Proxy address written into the managed dockerd's `daemon.json`.
 pub const ENGINE_PROXY_URL: &str = "http://127.0.0.1:23128";
-
-// Frame protocol shared with `helpers/vm-proxy/src/main.rs`. Only the
-// Windows relay speaks it; elsewhere the tests still check the constants.
-#[cfg_attr(not(windows), allow(dead_code))]
-const OPEN: u8 = 1;
-#[cfg_attr(not(windows), allow(dead_code))]
-const DATA: u8 = 2;
-#[cfg_attr(not(windows), allow(dead_code))]
-const EOF: u8 = 3;
-#[cfg_attr(not(windows), allow(dead_code))]
-const CLOSE: u8 = 4;
-#[cfg_attr(not(windows), allow(dead_code))]
-const READY: u8 = 5;
-const HEADER_LEN: usize = 9;
-#[cfg_attr(not(windows), allow(dead_code))]
-const MAX_PAYLOAD: usize = 256 * 1024;
 
 /// The VM side, built for the VM's architecture by `build.rs`.
 #[cfg(windows)]
@@ -127,21 +116,317 @@ impl EngineProxyState {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn frame(kind: u8, id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
-    frame.push(kind);
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
-}
+#[cfg(any(windows, test))]
+mod session {
+    use std::{
+        collections::HashMap,
+        future::Future,
+        io,
+        sync::{Arc, Mutex},
+    };
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_header(header: &[u8; HEADER_LEN]) -> (u8, u32, usize) {
-    let id = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-    let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
-    (header[0], id, len as usize)
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream},
+        sync::{mpsc, watch, Semaphore},
+    };
+
+    use super::*;
+
+    enum Inbound {
+        Data(Vec<u8>),
+        Eof,
+        Close,
+    }
+
+    struct Entry {
+        input: mpsc::Sender<Inbound>,
+        credit: Arc<Semaphore>,
+    }
+
+    struct Inner {
+        entries: Mutex<HashMap<u32, Entry>>,
+        output: mpsc::Sender<Vec<u8>>,
+        closed: watch::Sender<bool>,
+    }
+
+    #[derive(Clone)]
+    struct Session(Arc<Inner>);
+
+    impl Session {
+        fn is_closed(&self) -> bool {
+            *self.0.closed.borrow()
+        }
+
+        fn close(&self) {
+            self.0.closed.send_replace(true);
+        }
+
+        async fn closed(&self) {
+            let mut closed = self.0.closed.subscribe();
+            if !*closed.borrow_and_update() {
+                let _ = closed.changed().await;
+            }
+        }
+    }
+
+    /// Runs one multiplexed HTTP proxy relay session over stdio.
+    ///
+    /// Returns `true` when the session ended unexpectedly (helper exit, I/O
+    /// error or protocol violation), and `false` when stopped via `stop`.
+    /// Frame reads run on a dedicated task that is only cancelled on permanent
+    /// session teardown, avoiding partial-frame loss from `select!` ticks.
+    pub(super) async fn run_session<R, W, F, Fut>(
+        mut reader: R,
+        mut writer: W,
+        mut stop: watch::Receiver<bool>,
+        on_ready: impl Fn() + Send + Sync + 'static,
+        serve_conn: F,
+    ) -> bool
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+        F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (output, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (closed, _) = watch::channel(false);
+        let session = Session(Arc::new(Inner {
+            entries: Mutex::new(HashMap::new()),
+            output,
+            closed,
+        }));
+        let serve_conn = Arc::new(serve_conn);
+
+        let writer_session = session.clone();
+        let writer_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = writer_session.closed() => {}
+                _ = async {
+                    while let Some(bytes) = out_rx.recv().await {
+                        writer.write_all(&bytes).await?;
+                    }
+                    Ok::<_, io::Error>(())
+                } => {}
+            }
+            writer_session.close();
+        });
+
+        let reader_session = session.clone();
+        let reader_task = tokio::spawn(async move {
+            tokio::select! {
+                _ = reader_session.closed() => {}
+                _ = async {
+                    loop {
+                        let (kind, id, payload) = read_frame(&mut reader).await?;
+                        match kind {
+                            READY => on_ready(),
+                            OPEN => {
+                                let (tx, rx) = mpsc::channel(WINDOW + 2);
+                                let credit = Arc::new(Semaphore::new(WINDOW));
+                                {
+                                    let mut entries = reader_session
+                                        .0
+                                        .entries
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    if entries.contains_key(&id) {
+                                        return Err::<(), io::Error>(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "duplicate proxy stream id",
+                                        ));
+                                    }
+                                    entries.insert(
+                                        id,
+                                        Entry {
+                                            input: tx,
+                                            credit: credit.clone(),
+                                        },
+                                    );
+                                }
+                                let conn_session = reader_session.clone();
+                                let handler = serve_conn.clone();
+                                tokio::spawn(async move {
+                                    connection(conn_session, id, rx, credit, handler).await;
+                                });
+                            }
+                            CLOSE => {
+                                let removed = reader_session
+                                    .0
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .remove(&id);
+                                if let Some(entry) = removed {
+                                    let _ = entry.input.try_send(Inbound::Close);
+                                }
+                            }
+                            CREDIT => {
+                                let entries = reader_session
+                                    .0
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if let Some(entry) = entries.get(&id) {
+                                    if entry.credit.available_permits() >= WINDOW {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "excess proxy credits",
+                                        ));
+                                    }
+                                    entry.credit.add_permits(1);
+                                }
+                            }
+                            DATA | EOF => {
+                                let message = if kind == DATA {
+                                    Inbound::Data(payload)
+                                } else {
+                                    Inbound::Eof
+                                };
+                                let entries = reader_session
+                                    .0
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                if let Some(entry) = entries.get(&id) {
+                                    if entry.input.try_send(message).is_err() {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "proxy stream window exceeded",
+                                        ));
+                                    }
+                                }
+                            }
+                            _ => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "unexpected proxy frame",
+                                ));
+                            }
+                        }
+                    }
+                } => {}
+            }
+            reader_session.close();
+            reader_session
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        });
+
+        let unexpected = if *stop.borrow() {
+            false
+        } else {
+            tokio::select! {
+                _ = async {
+                    while !*stop.borrow_and_update() {
+                        if stop.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => false,
+                _ = session.closed() => !*stop.borrow(),
+            }
+        };
+
+        session.close();
+        let _ = tokio::join!(reader_task, writer_task);
+        unexpected
+    }
+
+    /// Bridges one relayed connection into the Windows-side HTTP proxy through
+    /// an in-memory duplex pipe, enforcing the bidirectional credit window and
+    /// preserving directional half-closes.
+    async fn connection<F, Fut>(
+        session: Session,
+        id: u32,
+        mut inbound: mpsc::Receiver<Inbound>,
+        credit: Arc<Semaphore>,
+        serve_conn: Arc<F>,
+    ) where
+        F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (proxy_side, relay_side) = tokio::io::duplex(MAX_PAYLOAD);
+        let (mut from_proxy, mut to_proxy) = tokio::io::split(relay_side);
+        let proxy = serve_conn(proxy_side);
+        let drain = async {
+            let mut buffer = vec![0; MAX_PAYLOAD];
+            loop {
+                let Ok(permit) = credit.acquire().await else {
+                    return;
+                };
+                let read = match from_proxy.read(&mut buffer).await {
+                    Ok(read) => read,
+                    Err(_) => return,
+                };
+                let kind = if read == 0 { EOF } else { DATA };
+                if session
+                    .0
+                    .output
+                    .send(frame(kind, id, &buffer[..read]))
+                    .await
+                    .is_err()
+                {
+                    session.close();
+                    return;
+                }
+                if read == 0 {
+                    return;
+                }
+                permit.forget();
+            }
+        };
+        // Ends only when the VM closes the connection (or the relay stops):
+        // client EOF half-closes towards the proxy while the response drains.
+        let feed = async {
+            let mut open = true;
+            while let Some(message) = inbound.recv().await {
+                match message {
+                    Inbound::Data(data) if open => {
+                        if to_proxy.write_all(&data).await.is_ok() {
+                            if session
+                                .0
+                                .output
+                                .send(frame(CREDIT, id, &[]))
+                                .await
+                                .is_err()
+                            {
+                                session.close();
+                                return;
+                            }
+                        } else {
+                            open = false;
+                        }
+                    }
+                    Inbound::Eof if open => {
+                        let _ = to_proxy.shutdown().await;
+                        open = false;
+                    }
+                    Inbound::Close => break,
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            _ = async { tokio::join!(proxy, drain) } => {}
+            _ = feed => {}
+            _ = session.closed() => {}
+        }
+        session
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
+        if !session.is_closed() {
+            tokio::select! {
+                _ = session.0.output.send(frame(CLOSE, id, &[])) => {}
+                _ = session.closed() => {}
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -149,12 +434,12 @@ pub(super) use relay::{install_vm_proxy, serve};
 
 #[cfg(windows)]
 mod relay {
-    use std::{collections::HashMap, io, process::Stdio, sync::Arc, time::Duration};
+    use std::{process::Stdio, sync::Arc, time::Duration};
 
     use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+        io::AsyncReadExt,
         process::Child,
-        sync::mpsc,
+        sync::watch,
         time::{sleep, timeout},
     };
 
@@ -166,11 +451,6 @@ mod relay {
 
     const POLL: Duration = Duration::from_secs(1);
     const RETRY: Duration = Duration::from_secs(3);
-
-    enum Inbound {
-        Data(Vec<u8>),
-        Eof,
-    }
 
     /// `<root>/<content hash>/rusker-vm-proxy` for the embedded build.
     fn vm_proxy_path() -> &'static (String, String) {
@@ -241,7 +521,7 @@ mod relay {
 
     /// One relay session. Returns an error to show when it ended
     /// unexpectedly; None when the engine session ended.
-    async fn run(host: &WslHost, state: &Arc<EngineProxyState>) -> Option<String> {
+    async fn run(host: &Arc<WslHost>, state: &Arc<EngineProxyState>) -> Option<String> {
         let path = match install_vm_proxy().await {
             Ok(path) => path,
             Err(error) => return Some(error),
@@ -261,69 +541,40 @@ mod relay {
                 );
             }
         };
-        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Some(t!("runtime_host.error.engine_proxy_stdio_unavailable").into_owned());
         };
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
-        let writer = tokio::spawn(async move {
-            let mut stdin = stdin;
-            while let Some(frame) = out_rx.recv().await {
-                if stdin.write_all(&frame).await.is_err() {
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let monitor_host = host.clone();
+        let monitor = tokio::spawn(async move {
+            let mut check = tokio::time::interval(POLL);
+            loop {
+                check.tick().await;
+                if !monitor_host.session_running() {
+                    stop_tx.send_replace(true);
                     break;
                 }
             }
         });
-        let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u32>();
-        let mut conns = HashMap::<u32, mpsc::Sender<Inbound>>::new();
-        let mut check = tokio::time::interval(POLL);
-        let unexpected = loop {
-            tokio::select! {
-                frame = read_frame(&mut stdout) => {
-                    let Ok((kind, id, payload)) = frame else { break true };
-                    match kind {
-                        READY => state.set_error(None),
-                        OPEN => {
-                            let (tx, rx) = mpsc::channel(64);
-                            conns.insert(id, tx);
-                            tokio::spawn(connection(
-                                id,
-                                rx,
-                                out_tx.clone(),
-                                done_tx.clone(),
-                                state.clone(),
-                            ));
-                        }
-                        DATA | EOF => {
-                            let message = if kind == DATA {
-                                Inbound::Data(payload)
-                            } else {
-                                Inbound::Eof
-                            };
-                            if let Some(tx) = conns.get(&id) {
-                                if tx.send(message).await.is_err() {
-                                    conns.remove(&id);
-                                }
-                            }
-                        }
-                        CLOSE => {
-                            conns.remove(&id);
-                        }
-                        _ => {}
-                    }
+
+        let ready_state = state.clone();
+        let conn_state = state.clone();
+        let unexpected = session::run_session(
+            stdout,
+            stdin,
+            stop_rx,
+            move || ready_state.set_error(None),
+            move |proxy_side| {
+                let state = conn_state.clone();
+                async move {
+                    let _ = http_proxy::serve(proxy_side, move || state.upstream()).await;
                 }
-                Some(id) = done_rx.recv() => {
-                    conns.remove(&id);
-                }
-                _ = check.tick() => {
-                    if !host.session_running() {
-                        break false;
-                    }
-                }
-            }
-        };
-        drop(conns);
-        drop(out_tx);
-        writer.abort();
+            },
+        )
+        .await;
+
+        monitor.abort();
         let stderr = finish(child).await;
         unexpected.then(|| {
             if stderr.is_empty() {
@@ -343,83 +594,28 @@ mod relay {
         let _ = child.wait().await;
         stderr.trim().chars().take(1024).collect()
     }
-
-    async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, u32, Vec<u8>)> {
-        let mut header = [0u8; HEADER_LEN];
-        reader.read_exact(&mut header).await?;
-        let (kind, id, len) = parse_header(&header);
-        if len > MAX_PAYLOAD {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                t!("runtime_host.error.frame_too_large").into_owned(),
-            ));
-        }
-        let mut payload = vec![0; len];
-        reader.read_exact(&mut payload).await?;
-        Ok((kind, id, payload))
-    }
-
-    /// Bridges one relayed connection into the Windows-side HTTP proxy
-    /// through an in-memory pipe, keeping half-closes in both directions.
-    async fn connection(
-        id: u32,
-        mut inbound: mpsc::Receiver<Inbound>,
-        out: mpsc::Sender<Vec<u8>>,
-        done: mpsc::UnboundedSender<u32>,
-        state: Arc<EngineProxyState>,
-    ) {
-        let (proxy_side, relay_side) = tokio::io::duplex(MAX_PAYLOAD);
-        let (mut from_proxy, mut to_proxy) = tokio::io::split(relay_side);
-        let proxy = async move {
-            let _ = http_proxy::serve(proxy_side, move || state.upstream()).await;
-        };
-        let drain = async {
-            let mut buffer = vec![0; MAX_PAYLOAD];
-            loop {
-                let read = match from_proxy.read(&mut buffer).await {
-                    Ok(read) => read,
-                    Err(_) => return,
-                };
-                let message = if read == 0 {
-                    frame(EOF, id, &[])
-                } else {
-                    frame(DATA, id, &buffer[..read])
-                };
-                if out.send(message).await.is_err() || read == 0 {
-                    return;
-                }
-            }
-        };
-        // Ends only when the VM closes the connection (or the relay stops):
-        // then everything is aborted.
-        let feed = async {
-            let mut open = true;
-            while let Some(message) = inbound.recv().await {
-                match message {
-                    Inbound::Data(data) if open => {
-                        open = to_proxy.write_all(&data).await.is_ok();
-                    }
-                    Inbound::Eof if open => {
-                        let _ = to_proxy.shutdown().await;
-                        open = false;
-                    }
-                    _ => {}
-                }
-            }
-        };
-        tokio::select! {
-            _ = async { tokio::join!(proxy, drain) } => {}
-            _ = feed => {}
-        }
-        let _ = out.send(frame(CLOSE, id, &[])).await;
-        let _ = done.send(id);
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        sync::watch,
+    };
+
     use super::*;
-    use crate::settings::ProxyMode;
+    use crate::{
+        runtime_host::mux_frame::{parse_header, HEADER_LEN},
+        settings::ProxyMode,
+    };
 
     #[test]
     fn dockerd_always_uses_the_relay() {
@@ -463,6 +659,7 @@ mod tests {
             ("EOF", EOF),
             ("CLOSE", CLOSE),
             ("READY", READY),
+            ("CREDIT", CREDIT),
         ] {
             assert!(
                 source.contains(&format!("const {name}: u8 = {value};")),
@@ -471,9 +668,144 @@ mod tests {
         }
         assert!(source.contains(&format!("const HEADER_LEN: usize = {HEADER_LEN};")));
         assert!(source.contains("const MAX_PAYLOAD: usize = 256 * 1024;"));
+        assert!(source.contains(&format!("const WINDOW: usize = {WINDOW};")));
         assert_eq!(MAX_PAYLOAD, 256 * 1024);
         // Listens on the VM loopback only, never on all interfaces.
         assert!(source.contains("TcpListener::bind((\"127.0.0.1\", port))"));
         assert!(INSTALL_VM_PROXY_SCRIPT.contains(VM_PROXY_ROOT));
+    }
+
+    #[tokio::test]
+    async fn session_preserves_fragmented_frames_and_credit_window() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host_io, vm_io) = tokio::io::duplex(MAX_PAYLOAD * 4);
+            let (host_read, host_write) = tokio::io::split(host_io);
+            let (mut vm_read, mut vm_write) = tokio::io::split(vm_io);
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready_flag = ready.clone();
+
+            let response_len = MAX_PAYLOAD * (WINDOW + 3);
+            let runner = tokio::spawn(session::run_session(
+                host_read,
+                host_write,
+                stop_rx,
+                move || ready_flag.store(true, Ordering::SeqCst),
+                move |mut proxy_side| async move {
+                    let mut req = Vec::new();
+                    proxy_side.read_to_end(&mut req).await.unwrap();
+                    assert_eq!(req, b"GET http://example.test/ HTTP/1.1\r\n\r\n");
+                    proxy_side.write_all(&vec![0x5a; response_len]).await.unwrap();
+                    proxy_side.shutdown().await.unwrap();
+                },
+            ));
+
+            // Write READY and OPEN + fragmented DATA in tiny chunks to exercise
+            // partial reads while other tasks run concurrently.
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&frame(READY, 0, &[]));
+            wire.extend_from_slice(&frame(OPEN, 1, &[]));
+            wire.extend_from_slice(&frame(DATA, 1, b"GET http://example.test/ HTTP/1.1\r\n\r\n"));
+            wire.extend_from_slice(&frame(EOF, 1, &[]));
+            for chunk in wire.chunks(3) {
+                vm_write.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+
+            let mut received = 0usize;
+            let mut got_credit = false;
+            let mut got_eof = false;
+            loop {
+                let (kind, id, payload) = read_frame(&mut vm_read).await.unwrap();
+                assert_eq!(id, 1);
+                match kind {
+                    CREDIT => got_credit = true,
+                    DATA => {
+                        assert!(payload.iter().all(|b| *b == 0x5a));
+                        received += payload.len();
+                        vm_write.write_all(&frame(CREDIT, 1, &[])).await.unwrap();
+                    }
+                    EOF => got_eof = true,
+                    CLOSE => break,
+                    other => panic!("unexpected frame kind {other}"),
+                }
+            }
+            assert!(ready.load(Ordering::SeqCst));
+            assert!(got_credit);
+            assert!(got_eof);
+            assert_eq!(received, response_len);
+
+            stop_tx.send_replace(true);
+            let unexpected = runner.await.unwrap();
+            assert!(!unexpected);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_proxy_stream_does_not_block_fast_stream() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host_io, vm_io) = tokio::io::duplex(MAX_PAYLOAD * 4);
+            let (host_read, host_write) = tokio::io::split(host_io);
+            let (mut vm_read, mut vm_write) = tokio::io::split(vm_io);
+            let (stop_tx, stop_rx) = watch::channel(false);
+
+            let runner = tokio::spawn(session::run_session(
+                host_read,
+                host_write,
+                stop_rx,
+                || {},
+                |mut proxy_side| async move {
+                    let mut first = [0u8; 4];
+                    if proxy_side.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if &first == b"SLOW" {
+                        // Never read further; blocks its own stream only.
+                        std::future::pending::<()>().await;
+                    } else {
+                        proxy_side.write_all(b"FAST_OK").await.unwrap();
+                        proxy_side.shutdown().await.unwrap();
+                    }
+                },
+            ));
+
+            // Saturate stream 1's duplex buffer within the credit window.
+            vm_write.write_all(&frame(OPEN, 1, &[])).await.unwrap();
+            vm_write.write_all(&frame(DATA, 1, b"SLOW")).await.unwrap();
+            for _ in 0..3 {
+                vm_write
+                    .write_all(&frame(DATA, 1, &vec![7; MAX_PAYLOAD]))
+                    .await
+                    .unwrap();
+            }
+
+            // Stream 2 must still complete promptly while stream 1 is stalled.
+            vm_write.write_all(&frame(OPEN, 2, &[])).await.unwrap();
+            vm_write.write_all(&frame(DATA, 2, b"FAST")).await.unwrap();
+            vm_write.write_all(&frame(EOF, 2, &[])).await.unwrap();
+
+            let mut fast_body = Vec::new();
+            loop {
+                let (kind, id, payload) = read_frame(&mut vm_read).await.unwrap();
+                if id == 2 {
+                    match kind {
+                        DATA => {
+                            fast_body.extend_from_slice(&payload);
+                            vm_write.write_all(&frame(CREDIT, 2, &[])).await.unwrap();
+                        }
+                        CLOSE => break,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(fast_body, b"FAST_OK");
+
+            stop_tx.send_replace(true);
+            assert!(!runner.await.unwrap());
+        })
+        .await
+        .unwrap();
     }
 }
