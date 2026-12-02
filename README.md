@@ -10,8 +10,33 @@ Rusker Desktop 是一个使用 **Rust + [GPUI Kit](https://gpui-kit.com/)** 构�
 
 </div>
 
+## 界面预览
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/containers-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/containers.png" />
+    <img src="docs/screenshots/containers.png" alt="Rusker Desktop 容器管理界面" width="100%" />
+  </picture>
+</p>
 
+| 概览 | 容器管理（支持 Compose 分组与实时资源占用） |
+| :---: | :---: |
+| ![概览](docs/screenshots/overview.png) | ![容器管理](docs/screenshots/containers.png) |
+
+| 容器详情（日志 / 详情 / 挂载 / 命令行 / 文件 / 统计） | 镜像管理 |
+| :---: | :---: |
+| ![容器详情](docs/screenshots/container-detail.png) | ![镜像管理](docs/screenshots/images.png) |
+
+| 卷管理 | 设置与深色主题 |
+| :---: | :---: |
+| ![卷管理](docs/screenshots/volumes.png) | ![设置](docs/screenshots/settings.png) |
+
+<details>
+  <summary>深色主题预览</summary>
+  <br />
+  <img src="docs/screenshots/containers-dark.png" alt="Rusker Desktop 深色主题" width="100%" />
+</details>
 
 ## 开源与商业使用
 
