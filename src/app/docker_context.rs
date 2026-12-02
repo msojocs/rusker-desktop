@@ -141,7 +141,7 @@ impl RuskerApp {
 
     /// Persists "don't ask again" without touching other unsaved edits.
     fn skip_docker_context_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = &self.settings_store else {
+        let Some(store) = &self.settings_ui.store else {
             return;
         };
         let mut saved = self.settings.clone();
@@ -149,7 +149,7 @@ impl RuskerApp {
         match store.save(&saved) {
             Ok(()) => {
                 self.settings = saved;
-                self.settings_draft.skip_docker_context_prompt = true;
+                self.settings_ui.draft.skip_docker_context_prompt = true;
             }
             Err(error) => self.notify_error(error.to_string(), cx),
         }

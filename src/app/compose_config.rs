@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 
+use gpui_kit::component::input::{Editor, EditorState};
 use super::*;
 
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;

@@ -71,14 +71,15 @@ pub struct RuntimeHostService {
 
 impl RuntimeHostService {
     pub fn new() -> Result<Self, RuntimeHostError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("rusker-runtime-host")
-            .build()
-            .map_err(|source| RuntimeHostError::Io {
+        let runtime =
+            crate::runtime::build_shared_runtime().map_err(|source| RuntimeHostError::Io {
                 action: t!("runtime_host.action.create_runtime").into_owned(),
                 source,
             })?;
+        Self::with_runtime(runtime)
+    }
+
+    pub fn with_runtime(runtime: Arc<Runtime>) -> Result<Self, RuntimeHostError> {
         let host = Arc::new(wsl::WslHost::discover()?);
         let operation_lock = Arc::new(RwLock::new(()));
         #[cfg(windows)]
@@ -90,7 +91,7 @@ impl RuntimeHostService {
             runtime.spawn(engine_watchdog(host.clone(), operation_lock.clone()));
         }
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime,
             host,
             operation_lock,
         })

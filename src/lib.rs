@@ -13,6 +13,7 @@ pub mod format;
 pub mod i18n;
 pub mod image;
 pub mod model;
+pub mod runtime;
 pub mod runtime_host;
 pub mod settings;
 pub mod tray;

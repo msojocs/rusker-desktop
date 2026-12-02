@@ -153,7 +153,7 @@ impl RuskerApp {
             || self.desktop_import.scanning
             || self.busy.is_some()
             || self.runtime_busy.is_some()
-            || self.settings_applying
+            || self.settings_ui.applying
             || self.engine_transition.is_some()
             || self.recovering()
             || self.quitting

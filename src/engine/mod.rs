@@ -28,6 +28,8 @@ pub enum EngineError {
     #[error("{}", t!("engine.error.connect", detail = .0))]
     Connect(String),
     #[error("{}", t!("engine.error.operation", action = action, message = message))]
+    Transport { action: String, message: String },
+    #[error("{}", t!("engine.error.operation", action = action, message = message))]
     Operation { action: String, message: String },
     #[error("{}", t!("engine.error.timeout", action = action, seconds = seconds))]
     Timeout { action: String, seconds: u64 },
@@ -44,6 +46,44 @@ impl EngineError {
             message: error.to_string(),
         }
     }
+
+    pub(crate) fn from_bollard(
+        action: impl Into<String>,
+        error: bollard::errors::Error,
+    ) -> Self {
+        if is_bollard_transport_error(&error) {
+            Self::Transport {
+                action: action.into(),
+                message: error.to_string(),
+            }
+        } else {
+            Self::Operation {
+                action: action.into(),
+                message: error.to_string(),
+            }
+        }
+    }
+
+    /// Whether this error indicates a broken or unresponsive transport/session
+    /// and should invalidate the cached engine client pool. Normal HTTP 4xx/5xx
+    /// API responses and local validation failures leave the pool intact.
+    pub fn should_invalidate_client(&self) -> bool {
+        matches!(
+            self,
+            Self::Connect(_) | Self::Transport { .. } | Self::Timeout { .. }
+        )
+    }
+}
+
+fn is_bollard_transport_error(error: &bollard::errors::Error) -> bool {
+    matches!(
+        error,
+        bollard::errors::Error::IOError { .. }
+            | bollard::errors::Error::HyperResponseError { .. }
+            | bollard::errors::Error::HyperLegacyError { .. }
+            | bollard::errors::Error::RequestTimeoutError
+            | bollard::errors::Error::SocketNotFoundError(_)
+    )
 }
 
 #[derive(Clone)]
@@ -54,15 +94,16 @@ pub struct EngineService {
 
 impl EngineService {
     pub fn new() -> Result<Self, EngineError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("rusker-engine")
-            .build()
+        let runtime = crate::runtime::build_shared_runtime()
             .map_err(|error| EngineError::Runtime(error.to_string()))?;
-        Ok(Self {
-            runtime: Arc::new(runtime),
+        Ok(Self::with_runtime(runtime))
+    }
+
+    pub fn with_runtime(runtime: Arc<Runtime>) -> Self {
+        Self {
+            runtime,
             clients: Arc::new(connection::ClientCache::default()),
-        })
+        }
     }
 
     fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
@@ -93,8 +134,10 @@ impl EngineService {
             // The initialization mutex is no longer held: unrelated operations
             // and long-running streams execute concurrently.
             let result = operation(engine.clone()).await;
-            if result.is_err() {
-                clients.invalidate(&engine).await;
+            if let Err(error) = &result {
+                if error.should_invalidate_client() {
+                    clients.invalidate(&engine).await;
+                }
             }
             // Never replay a mutation after a transport error: the daemon may
             // already have applied it. The next user operation reconnects.
@@ -407,10 +450,58 @@ where
 {
     match tokio::time::timeout(duration, future).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(EngineError::operation(action, error)),
+        Ok(Err(error)) => Err(EngineError::from_bollard(action, error)),
         Err(_) => Err(EngineError::Timeout {
             action: action.into(),
             seconds: duration.as_secs(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transport_connect_and_timeout_errors_invalidate_client_cache() {
+        let not_found = EngineError::from_bollard(
+            "inspect",
+            bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                message: "No such container".into(),
+            },
+        );
+        assert!(!not_found.should_invalidate_client());
+
+        let conflict = EngineError::from_bollard(
+            "remove image",
+            bollard::errors::Error::DockerResponseServerError {
+                status_code: 409,
+                message: "image is being used".into(),
+            },
+        );
+        assert!(!conflict.should_invalidate_client());
+
+        let validation = EngineError::operation("validate", "invalid container name");
+        assert!(!validation.should_invalidate_client());
+
+        let io_err = EngineError::from_bollard(
+            "snapshot",
+            bollard::errors::Error::IOError {
+                err: std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"),
+            },
+        );
+        assert!(io_err.should_invalidate_client());
+
+        let req_timeout =
+            EngineError::from_bollard("pull", bollard::errors::Error::RequestTimeoutError);
+        assert!(req_timeout.should_invalidate_client());
+
+        assert!(EngineError::Connect("refused".into()).should_invalidate_client());
+        assert!(EngineError::Timeout {
+            action: "ping".into(),
+            seconds: 10
+        }
+        .should_invalidate_client());
     }
 }

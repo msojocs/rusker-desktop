@@ -354,7 +354,7 @@ async fn exec_exit_code(client: &Docker, id: &str, action: &str) -> Result<i64, 
             let state = client
                 .inspect_exec(id)
                 .await
-                .map_err(|error| EngineError::operation(action, error))?;
+                .map_err(|error| EngineError::from_bollard(action, error))?;
             match state.running {
                 Some(true) => sleep(Duration::from_millis(25)).await,
                 Some(false) => {
@@ -413,13 +413,13 @@ pub(super) async fn list_directory(
                 },
             )
             .await
-            .map_err(|error| EngineError::operation(&action, error))?;
+            .map_err(|error| EngineError::from_bollard(&action, error))?;
         drop(create_span);
         let start_span = crate::diagnostics::PerfSpan::new("directory.exec.start");
         let StartExecResults::Attached { mut output, input } = client
             .start_exec(&created.id, Some(attach_options()))
             .await
-            .map_err(|error| EngineError::operation(&action, error))?
+            .map_err(|error| EngineError::from_bollard(&action, error))?
         else {
             return Err(EngineError::operation(
                 &action,
@@ -433,7 +433,7 @@ pub(super) async fn list_directory(
         let mut stderr = Vec::new();
         let mut output_bytes = 0usize;
         while let Some(frame) = output.next().await {
-            let frame = frame.map_err(|error| EngineError::operation(&action, error))?;
+            let frame = frame.map_err(|error| EngineError::from_bollard(&action, error))?;
             let (target, message) = match frame {
                 LogOutput::StdErr { message } => (&mut stderr, message),
                 LogOutput::StdOut { message } | LogOutput::Console { message } => {
@@ -603,7 +603,7 @@ pub(super) async fn stats(client: &Docker, id: &str) -> Result<ContainerStats, E
     tokio::pin!(stream);
     match timeout(REQUEST_TIMEOUT, stream.next()).await {
         Ok(Some(Ok(sample))) => Ok(stats_from_sample(&sample)),
-        Ok(Some(Err(error))) => Err(EngineError::operation(&action, error)),
+        Ok(Some(Err(error))) => Err(EngineError::from_bollard(&action, error)),
         Ok(None) => Err(EngineError::operation(
             &action,
             t!("engine.error.no_stats_sample"),

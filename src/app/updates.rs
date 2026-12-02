@@ -67,16 +67,18 @@ impl Drop for UpdateState {
 }
 
 impl UpdateState {
+    pub(super) fn with_runtime(runtime: Option<Arc<Runtime>>) -> Self {
+        let mut state = Self::default();
+        state.runtime = runtime;
+        state
+    }
+
     fn client(&mut self) -> Result<(Arc<Runtime>, UpdateService), String> {
         if self.runtime.is_none() {
-            self.runtime = Some(Arc::new(
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .thread_name("rusker-updates")
-                    .enable_all()
-                    .build()
+            self.runtime = Some(
+                rusker_desktop::runtime::build_shared_runtime()
                     .map_err(|error| error.to_string())?,
-            ));
+            );
         }
         let service = UpdateService::new().map_err(|error| error.to_string())?;
         Ok((self.runtime.as_ref().expect("initialized").clone(), service))

@@ -454,7 +454,7 @@ impl DockerEngine {
         let result = timeout(REQUEST_TIMEOUT, async {
             let mut logs = String::new();
             while let Some(output) = stream.try_next().await.map_err(|error| {
-                EngineError::operation(t!("engine.action.read_container_logs"), error)
+                EngineError::from_bollard(t!("engine.action.read_container_logs"), error)
             })? {
                 logs.push_str(&output.to_string());
                 if logs.len() > 256 * 1024 {
@@ -552,7 +552,7 @@ impl DockerEngine {
                     action: t!("engine.action.pull_image_wait", reference = reference).into_owned(),
                     seconds: client.timeout().as_secs(),
                 },
-                error => EngineError::operation(
+                error => EngineError::from_bollard(
                     t!("engine.action.pull_image", reference = reference),
                     error,
                 ),
@@ -862,7 +862,7 @@ impl DockerEngine {
             while let Some(chunk) = archive
                 .try_next()
                 .await
-                .map_err(|error| EngineError::operation(&action, error))?
+                .map_err(|error| EngineError::from_bollard(&action, error))?
             {
                 file.write_all(&chunk).await.map_err(|error| {
                     EngineError::operation(
@@ -926,7 +926,7 @@ impl DockerEngine {
             Ok(Err(BollardError::DockerResponseServerError {
                 status_code: 404, ..
             })) => Ok(()),
-            Ok(Err(error)) => Err(EngineError::operation(action, error)),
+            Ok(Err(error)) => Err(EngineError::from_bollard(action, error)),
             Err(_) => Err(EngineError::Timeout {
                 action: action.into(),
                 seconds: REQUEST_TIMEOUT.as_secs(),
@@ -1043,7 +1043,7 @@ impl DockerEngine {
             }
             Ok(Some(Ok(response))) => response.status_code,
             Ok(Some(Err(BollardError::DockerContainerWaitError { code, .. }))) => code,
-            Ok(Some(Err(error))) => return Err(EngineError::operation(action, error)),
+            Ok(Some(Err(error))) => return Err(EngineError::from_bollard(action, error)),
             Ok(None) => {
                 return Err(EngineError::operation(
                     action,
@@ -1066,7 +1066,7 @@ impl DockerEngine {
             while let Some(output) = logs
                 .try_next()
                 .await
-                .map_err(|error| EngineError::operation(action, error))?
+                .map_err(|error| EngineError::from_bollard(action, error))?
             {
                 let (target, message) = match output {
                     LogOutput::StdErr { message } => (&mut stderr, message),
