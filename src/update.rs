@@ -4,7 +4,16 @@
 //! `DownloadedUpdate` alive for as long as its installer path is needed. This
 //! module never executes the downloaded file.
 
-use std::{cmp::Ordering, path::PathBuf, time::Duration};
+use std::{
+    cmp::Ordering,
+    io::{Read as _, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use directories::ProjectDirs;
 use futures_util::StreamExt;
@@ -13,7 +22,11 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::{io::AsyncWriteExt, sync::watch};
+use tokio::{
+    io::{AsyncSeekExt, AsyncWriteExt},
+    sync::{watch, RwLock},
+    task::JoinSet,
+};
 use url::Url;
 
 pub const CURRENT_VERSION: &str = env!("RUSKER_APP_VERSION");
@@ -27,6 +40,13 @@ const METADATA_LIMIT: usize = 2 * 1024 * 1024;
 const CHECKSUM_LIMIT: usize = 1024 * 1024;
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MULTIPART_MIN_SIZE: u64 = 2 * 1024 * 1024;
+const MULTIPART_CONCURRENCY: usize = 8;
+const MIN_CHUNK_SIZE: u64 = 512 * 1024;
+const MAX_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_CHUNK_RETRIES: usize = 2;
+const CHUNK_RETRY_DELAY: Duration = Duration::from_millis(300);
+const VERIFY_BUFFER_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateChannel {
@@ -217,63 +237,635 @@ impl UpdateService {
             .tempdir_in(cache)?;
         let partial_path = directory.path().join("installer.partial");
         let path = directory.path().join(&update.asset.name);
-        let response = self
-            .client
-            .get(&update.asset.browser_download_url)
-            .timeout(DOWNLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(network)?;
-        let response = check_status(response)?;
-        if let Some(actual) = response.content_length() {
-            if actual != update.size {
-                return Err(UpdateError::SizeMismatch {
-                    expected: update.size,
-                    actual,
-                });
-            }
-        }
-        let mut file = tokio::fs::File::create(&partial_path).await?;
-        let mut stream = response.bytes_stream();
-        let mut hash = Sha256::new();
-        let mut downloaded = 0u64;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(network)?;
-            downloaded = downloaded
-                .checked_add(chunk.len() as u64)
-                .ok_or(UpdateError::ResponseTooLarge)?;
-            if downloaded > update.size {
-                return Err(UpdateError::SizeMismatch {
-                    expected: update.size,
-                    actual: downloaded,
-                });
-            }
-            file.write_all(&chunk).await?;
-            hash.update(&chunk);
-            progress.send_replace(DownloadProgress {
-                downloaded_bytes: downloaded,
-                total_bytes: update.size,
-            });
-        }
-        if downloaded != update.size {
-            return Err(UpdateError::SizeMismatch {
-                expected: update.size,
-                actual: downloaded,
-            });
-        }
-        let actual_hash: [u8; 32] = hash.finalize().into();
-        if actual_hash != expected_hash {
-            return Err(UpdateError::ChecksumMismatch);
-        }
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
+        let progress = Arc::new(progress);
+        download_asset_to_file(
+            &self.client,
+            &update.asset.browser_download_url,
+            update.size,
+            expected_hash,
+            &partial_path,
+            &progress,
+            MultipartConfig::PRODUCTION,
+            allowed_redirect,
+        )
+        .await?;
         tokio::fs::rename(partial_path, &path).await?;
         Ok(DownloadedUpdate {
             path,
             _directory: directory,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ByteRange {
+    start: u64,
+    end: u64,
+}
+
+impl ByteRange {
+    fn len(self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    fn header_value(self) -> String {
+        format!("bytes={}-{}", self.start, self.end)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MultipartConfig {
+    min_size: u64,
+    concurrency: usize,
+    min_chunk_size: u64,
+    max_chunk_size: u64,
+    max_retries: usize,
+    retry_delay: Duration,
+}
+
+impl MultipartConfig {
+    const PRODUCTION: Self = Self {
+        min_size: MULTIPART_MIN_SIZE,
+        concurrency: MULTIPART_CONCURRENCY,
+        min_chunk_size: MIN_CHUNK_SIZE,
+        max_chunk_size: MAX_CHUNK_SIZE,
+        max_retries: MAX_CHUNK_RETRIES,
+        retry_delay: CHUNK_RETRY_DELAY,
+    };
+}
+
+fn plan_chunks(total_size: u64, config: MultipartConfig) -> Vec<ByteRange> {
+    if total_size == 0 {
+        return Vec::new();
+    }
+    if total_size < config.min_size || config.concurrency <= 1 {
+        return vec![ByteRange {
+            start: 0,
+            end: total_size - 1,
+        }];
+    }
+    let min_chunk = config.min_chunk_size.max(1);
+    let max_chunk = config.max_chunk_size.max(min_chunk);
+    let target_chunks = (config.concurrency as u64).saturating_mul(2).max(1);
+    let chunk_size = total_size
+        .div_ceil(target_chunks)
+        .clamp(min_chunk, max_chunk);
+    let mut chunks = Vec::with_capacity(total_size.div_ceil(chunk_size) as usize);
+    let mut start = 0u64;
+    while start < total_size {
+        let end = start.saturating_add(chunk_size - 1).min(total_size - 1);
+        chunks.push(ByteRange { start, end });
+        match end.checked_add(1) {
+            Some(next) => start = next,
+            None => break,
+        }
+    }
+    chunks
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_part, end_part) = range_part.split_once('-')?;
+    let start: u64 = start_part.parse().ok()?;
+    let end: u64 = end_part.parse().ok()?;
+    let total: u64 = total_part.parse().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+fn validate_partial_response(
+    response: Response,
+    range: ByteRange,
+    expected_total: u64,
+    expected_etag: Option<&str>,
+) -> Result<Response, UpdateError> {
+    let content_range = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| {
+            UpdateError::InvalidRelease("missing or invalid Content-Range header".into())
+        })?;
+    let (start, end, total) = content_range;
+    if total != expected_total {
+        return Err(UpdateError::SizeMismatch {
+            expected: expected_total,
+            actual: total,
+        });
+    }
+    if start != range.start || end != range.end {
+        return Err(UpdateError::InvalidRelease(
+            "server returned unexpected byte range".into(),
+        ));
+    }
+    if let Some(actual_len) = response.content_length() {
+        if actual_len != range.len() {
+            return Err(UpdateError::SizeMismatch {
+                expected: range.len(),
+                actual: actual_len,
+            });
+        }
+    }
+    if let (Some(expected), Some(actual)) = (
+        expected_etag,
+        response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok()),
+    ) {
+        if actual != expected {
+            return Err(UpdateError::InvalidRelease(
+                "release asset changed during download".into(),
+            ));
+        }
+    }
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_asset_to_file(
+    client: &Client,
+    url: &str,
+    expected_size: u64,
+    expected_hash: [u8; 32],
+    partial_path: &Path,
+    progress: &Arc<watch::Sender<DownloadProgress>>,
+    config: MultipartConfig,
+    allow_url: fn(&Url) -> bool,
+) -> Result<(), UpdateError> {
+    let chunks = plan_chunks(expected_size, config);
+    if chunks.len() <= 1 {
+        let response = client
+            .get(url)
+            .timeout(DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+            .map_err(network)?;
+        let response = check_status(response)?;
+        return stream_full_response(
+            response,
+            expected_size,
+            expected_hash,
+            partial_path,
+            progress,
+        )
+        .await;
+    }
+
+    let first = chunks[0];
+    let response = client
+        .get(url)
+        .header(header::RANGE, first.header_value())
+        .timeout(DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .map_err(network)?;
+
+    match response.status() {
+        StatusCode::OK => {
+            stream_full_response(
+                response,
+                expected_size,
+                expected_hash,
+                partial_path,
+                progress,
+            )
+            .await
+        }
+        StatusCode::PARTIAL_CONTENT => {
+            let response = validate_partial_response(response, first, expected_size, None)?;
+            download_multipart(
+                client,
+                url,
+                response,
+                chunks,
+                expected_size,
+                expected_hash,
+                partial_path,
+                progress,
+                config,
+                allow_url,
+            )
+            .await
+        }
+        _ => {
+            check_status(response)?;
+            unreachable!("check_status only returns Ok for HTTP 200")
+        }
+    }
+}
+
+async fn stream_full_response(
+    response: Response,
+    expected_size: u64,
+    expected_hash: [u8; 32],
+    partial_path: &Path,
+    progress: &watch::Sender<DownloadProgress>,
+) -> Result<(), UpdateError> {
+    if let Some(actual) = response.content_length() {
+        if actual != expected_size {
+            return Err(UpdateError::SizeMismatch {
+                expected: expected_size,
+                actual,
+            });
+        }
+    }
+    let mut file = tokio::fs::File::create(partial_path).await?;
+    let mut stream = response.bytes_stream();
+    let mut hash = Sha256::new();
+    let mut downloaded = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(network)?;
+        downloaded = downloaded
+            .checked_add(chunk.len() as u64)
+            .ok_or(UpdateError::ResponseTooLarge)?;
+        if downloaded > expected_size {
+            return Err(UpdateError::SizeMismatch {
+                expected: expected_size,
+                actual: downloaded,
+            });
+        }
+        file.write_all(&chunk).await?;
+        hash.update(&chunk);
+        progress.send_replace(DownloadProgress {
+            downloaded_bytes: downloaded,
+            total_bytes: expected_size,
+        });
+    }
+    if downloaded != expected_size {
+        return Err(UpdateError::SizeMismatch {
+            expected: expected_size,
+            actual: downloaded,
+        });
+    }
+    let actual_hash: [u8; 32] = hash.finalize().into();
+    if actual_hash != expected_hash {
+        return Err(UpdateError::ChecksumMismatch);
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
+struct MultipartShared {
+    client: Client,
+    origin_url: String,
+    active_url: RwLock<String>,
+    expected_size: u64,
+    expected_etag: Option<String>,
+    chunks: Vec<ByteRange>,
+    next_index: AtomicUsize,
+    downloaded: AtomicU64,
+    partial_path: PathBuf,
+    progress: Arc<watch::Sender<DownloadProgress>>,
+    config: MultipartConfig,
+    allow_url: fn(&Url) -> bool,
+}
+
+enum ChunkAttemptError {
+    Retryable(UpdateError),
+    RefreshUrl(UpdateError),
+    Fatal(UpdateError),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_multipart(
+    client: &Client,
+    origin_url: &str,
+    first_response: Response,
+    chunks: Vec<ByteRange>,
+    expected_size: u64,
+    expected_hash: [u8; 32],
+    partial_path: &Path,
+    progress: &Arc<watch::Sender<DownloadProgress>>,
+    config: MultipartConfig,
+    allow_url: fn(&Url) -> bool,
+) -> Result<(), UpdateError> {
+    let expected_etag = first_response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let resolved_url = if allow_url(first_response.url()) {
+        first_response.url().as_str().to_owned()
+    } else {
+        origin_url.to_owned()
+    };
+
+    // Pre-allocate once before workers open independent write handles.
+    let prealloc = tokio::fs::File::create(partial_path).await?;
+    prealloc.set_len(expected_size).await?;
+    drop(prealloc);
+
+    let worker_count = chunks.len().min(config.concurrency).max(1);
+    let shared = Arc::new(MultipartShared {
+        client: client.clone(),
+        origin_url: origin_url.to_owned(),
+        active_url: RwLock::new(resolved_url),
+        expected_size,
+        expected_etag,
+        chunks,
+        next_index: AtomicUsize::new(1),
+        downloaded: AtomicU64::new(0),
+        partial_path: partial_path.to_path_buf(),
+        progress: progress.clone(),
+        config,
+        allow_url,
+    });
+
+    let mut workers: JoinSet<Result<(), UpdateError>> = JoinSet::new();
+    let mut initial_response = Some(first_response);
+    for worker_id in 0..worker_count {
+        let shared = shared.clone();
+        let first_resp = if worker_id == 0 {
+            initial_response.take()
+        } else {
+            None
+        };
+        workers.spawn(async move { run_multipart_worker(shared, first_resp).await });
+    }
+
+    while let Some(result) = workers.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                return Err(error);
+            }
+            Err(join_error) => {
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                return Err(UpdateError::Io(std::io::Error::other(
+                    join_error.to_string(),
+                )));
+            }
+        }
+    }
+
+    let total_downloaded = shared.downloaded.load(AtomicOrdering::Relaxed);
+    if total_downloaded != expected_size {
+        return Err(UpdateError::SizeMismatch {
+            expected: expected_size,
+            actual: total_downloaded,
+        });
+    }
+
+    verify_and_sync_file(partial_path.to_path_buf(), expected_size, expected_hash).await
+}
+
+async fn run_multipart_worker(
+    shared: Arc<MultipartShared>,
+    mut first_response: Option<Response>,
+) -> Result<(), UpdateError> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&shared.partial_path)
+        .await?;
+
+    if let Some(response) = first_response.take() {
+        download_chunk_with_retries(&shared, &mut file, shared.chunks[0], Some(response)).await?;
+    }
+
+    loop {
+        let index = shared.next_index.fetch_add(1, AtomicOrdering::Relaxed);
+        let Some(&range) = shared.chunks.get(index) else {
+            break;
+        };
+        download_chunk_with_retries(&shared, &mut file, range, None).await?;
+    }
+
+    file.flush().await?;
+    Ok(())
+}
+
+async fn download_chunk_with_retries(
+    shared: &MultipartShared,
+    file: &mut tokio::fs::File,
+    range: ByteRange,
+    mut initial_response: Option<Response>,
+) -> Result<(), UpdateError> {
+    let mut force_origin = false;
+    for attempt in 0..=shared.config.max_retries {
+        let outcome = if let Some(response) = initial_response.take() {
+            stream_chunk_into_file(shared, file, range, response).await
+        } else {
+            fetch_and_stream_chunk(shared, file, range, force_origin).await
+        };
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(ChunkAttemptError::Fatal(error)) => return Err(error),
+            Err(ChunkAttemptError::RefreshUrl(error)) => {
+                if attempt == shared.config.max_retries {
+                    return Err(error);
+                }
+                force_origin = true;
+            }
+            Err(ChunkAttemptError::Retryable(error)) => {
+                if attempt == shared.config.max_retries {
+                    return Err(error);
+                }
+                let delay = shared
+                    .config
+                    .retry_delay
+                    .saturating_mul((attempt + 1) as u32);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    unreachable!("retry loop always returns on final attempt")
+}
+
+async fn fetch_and_stream_chunk(
+    shared: &MultipartShared,
+    file: &mut tokio::fs::File,
+    range: ByteRange,
+    force_origin: bool,
+) -> Result<(), ChunkAttemptError> {
+    let target_url = if force_origin {
+        shared.origin_url.clone()
+    } else {
+        shared.active_url.read().await.clone()
+    };
+    let using_cached_url = target_url != shared.origin_url;
+    let response = shared
+        .client
+        .get(&target_url)
+        .header(header::RANGE, range.header_value())
+        .timeout(DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| ChunkAttemptError::Retryable(network(error)))?;
+
+    let status = response.status();
+    if status != StatusCode::PARTIAL_CONTENT {
+        if using_cached_url
+            && matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::GONE
+            )
+        {
+            return Err(ChunkAttemptError::RefreshUrl(UpdateError::HttpStatus(
+                status.as_u16(),
+            )));
+        }
+        if status == StatusCode::OK {
+            return Err(ChunkAttemptError::Fatal(UpdateError::InvalidRelease(
+                "server did not honor byte range request".into(),
+            )));
+        }
+        let error = match check_status(response) {
+            Err(error) => error,
+            Ok(_) => unreachable!("HTTP 200 handled above"),
+        };
+        if matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT
+                | StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            return Err(ChunkAttemptError::Retryable(error));
+        }
+        return Err(ChunkAttemptError::Fatal(error));
+    }
+
+    if force_origin && (shared.allow_url)(response.url()) {
+        let mut active = shared.active_url.write().await;
+        *active = response.url().as_str().to_owned();
+    }
+
+    let response = validate_partial_response(
+        response,
+        range,
+        shared.expected_size,
+        shared.expected_etag.as_deref(),
+    )
+    .map_err(ChunkAttemptError::Fatal)?;
+
+    stream_chunk_into_file(shared, file, range, response).await
+}
+
+async fn stream_chunk_into_file(
+    shared: &MultipartShared,
+    file: &mut tokio::fs::File,
+    range: ByteRange,
+    response: Response,
+) -> Result<(), ChunkAttemptError> {
+    let expected_len = range.len();
+    file.seek(SeekFrom::Start(range.start))
+        .await
+        .map_err(|error| ChunkAttemptError::Fatal(UpdateError::Io(error)))?;
+
+    let mut stream = response.bytes_stream();
+    let mut written = 0u64;
+    while let Some(item) = stream.next().await {
+        let bytes = match item {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                rollback_progress(shared, written);
+                return Err(ChunkAttemptError::Retryable(network(error)));
+            }
+        };
+        let next_written = match written.checked_add(bytes.len() as u64) {
+            Some(value) if value <= expected_len => value,
+            Some(value) => {
+                rollback_progress(shared, written);
+                return Err(ChunkAttemptError::Fatal(UpdateError::SizeMismatch {
+                    expected: expected_len,
+                    actual: value,
+                }));
+            }
+            None => {
+                rollback_progress(shared, written);
+                return Err(ChunkAttemptError::Fatal(UpdateError::ResponseTooLarge));
+            }
+        };
+        if let Err(error) = file.write_all(&bytes).await {
+            rollback_progress(shared, written);
+            return Err(ChunkAttemptError::Fatal(UpdateError::Io(error)));
+        }
+        written = next_written;
+        let total_done = shared
+            .downloaded
+            .fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed)
+            .saturating_add(bytes.len() as u64);
+        shared.progress.send_replace(DownloadProgress {
+            downloaded_bytes: total_done.min(shared.expected_size),
+            total_bytes: shared.expected_size,
+        });
+    }
+
+    if written != expected_len {
+        rollback_progress(shared, written);
+        return Err(ChunkAttemptError::Retryable(UpdateError::SizeMismatch {
+            expected: expected_len,
+            actual: written,
+        }));
+    }
+    Ok(())
+}
+
+fn rollback_progress(shared: &MultipartShared, written: u64) {
+    if written == 0 {
+        return;
+    }
+    let previous = shared
+        .downloaded
+        .fetch_sub(written, AtomicOrdering::Relaxed);
+    let current = previous.saturating_sub(written);
+    shared.progress.send_replace(DownloadProgress {
+        downloaded_bytes: current.min(shared.expected_size),
+        total_bytes: shared.expected_size,
+    });
+}
+
+async fn verify_and_sync_file(
+    partial_path: PathBuf,
+    expected_size: u64,
+    expected_hash: [u8; 32],
+) -> Result<(), UpdateError> {
+    tokio::task::spawn_blocking(move || -> Result<(), UpdateError> {
+        // Windows `FlushFileBuffers` (`sync_all`) requires write access on the handle.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&partial_path)?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0u8; VERIFY_BUFFER_SIZE];
+        let mut total_read = 0u64;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            total_read = total_read
+                .checked_add(read as u64)
+                .ok_or(UpdateError::ResponseTooLarge)?;
+            hash.update(&buffer[..read]);
+        }
+        if total_read != expected_size {
+            return Err(UpdateError::SizeMismatch {
+                expected: expected_size,
+                actual: total_read,
+            });
+        }
+        let actual_hash: [u8; 32] = hash.finalize().into();
+        if actual_hash != expected_hash {
+            return Err(UpdateError::ChecksumMismatch);
+        }
+        file.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| UpdateError::Io(std::io::Error::other(error.to_string())))?
 }
 
 fn ensure_supported_platform() -> Result<(), UpdateError> {
@@ -848,5 +1440,400 @@ mod tests {
         assert!(downloaded.path.exists());
         drop(downloaded);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn plan_chunks_splits_large_files_without_gaps_or_overlaps() {
+        assert!(plan_chunks(0, MultipartConfig::PRODUCTION).is_empty());
+
+        let small = plan_chunks(MULTIPART_MIN_SIZE - 1, MultipartConfig::PRODUCTION);
+        assert_eq!(small.len(), 1);
+        assert_eq!(
+            small[0],
+            ByteRange {
+                start: 0,
+                end: MULTIPART_MIN_SIZE - 2
+            }
+        );
+
+        for size in [
+            MULTIPART_MIN_SIZE,
+            MULTIPART_MIN_SIZE + 123,
+            10 * 1024 * 1024 + 7,
+            100 * 1024 * 1024 + 99,
+        ] {
+            let chunks = plan_chunks(size, MultipartConfig::PRODUCTION);
+            assert!(chunks.len() >= 4, "size={size}");
+            let mut expected_start = 0u64;
+            for chunk in &chunks {
+                assert_eq!(chunk.start, expected_start);
+                assert!(chunk.start <= chunk.end);
+                assert!(chunk.len() <= MAX_CHUNK_SIZE);
+                expected_start = chunk.end + 1;
+            }
+            assert_eq!(expected_start, size);
+        }
+    }
+
+    #[test]
+    fn parse_content_range_validates_bounds() {
+        assert_eq!(
+            parse_content_range("bytes 0-1023/4096"),
+            Some((0, 1023, 4096))
+        );
+        assert_eq!(
+            parse_content_range(" bytes 1024-4095/4096 "),
+            Some((1024, 4095, 4096))
+        );
+        for invalid in [
+            "",
+            "items 0-10/20",
+            "bytes */4096",
+            "bytes 0-10/*",
+            "bytes 10-5/20",
+            "bytes 0-20/20",
+            "bytes 0-25/20",
+            "bytes a-b/20",
+        ] {
+            assert_eq!(parse_content_range(invalid), None, "{invalid}");
+        }
+    }
+
+    fn sha256_of(data: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        hasher.finalize().into()
+    }
+
+    fn test_payload(size: usize) -> Vec<u8> {
+        (0..size)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8)
+            .collect()
+    }
+
+    fn test_multipart_config() -> MultipartConfig {
+        MultipartConfig {
+            min_size: 4096,
+            concurrency: 4,
+            min_chunk_size: 2048,
+            max_chunk_size: 4096,
+            max_retries: 2,
+            retry_delay: Duration::from_millis(10),
+        }
+    }
+
+    fn test_http_client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
+    fn parse_request_range(headers: &str) -> Option<(usize, usize)> {
+        for line in headers.lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("range") {
+                    let rest = value.trim().strip_prefix("bytes=")?;
+                    let (start, end) = rest.split_once('-')?;
+                    return Some((start.parse().ok()?, end.parse().ok()?));
+                }
+            }
+        }
+        None
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockBehavior {
+        Normal,
+        IgnoreRange,
+        TruncateSecondChunkOnce,
+        ExpireRedirectAfterFirst,
+        ChangeEtagAfterFirst,
+        CorruptLastByte,
+    }
+
+    async fn spawn_mock_server(
+        payload: Vec<u8>,
+        behavior: MockBehavior,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = Arc::new(payload);
+        let range_requests = Arc::new(AtomicUsize::new(0));
+        let truncated_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let cdn_old_hits = Arc::new(AtomicUsize::new(0));
+
+        let range_requests_srv = range_requests.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = payload.clone();
+                let range_requests = range_requests_srv.clone();
+                let truncated_once = truncated_once.clone();
+                let origin_hits = origin_hits.clone();
+                let cdn_old_hits = cdn_old_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let requested_range = parse_request_range(&req);
+
+                    if matches!(behavior, MockBehavior::ExpireRedirectAfterFirst) {
+                        if path == "/asset" {
+                            let hit = origin_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            let location = if hit == 0 {
+                                format!("http://{addr}/cdn-old")
+                            } else {
+                                format!("http://{addr}/cdn-new")
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                        if path == "/cdn-old" {
+                            let hit = cdn_old_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            if hit > 0 {
+                                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                                return;
+                            }
+                        }
+                    }
+
+                    match (behavior, requested_range) {
+                        (MockBehavior::IgnoreRange, _) | (_, None) => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            let _ = socket.write_all(&payload).await;
+                        }
+                        (_, Some((start, end))) => {
+                            let count = range_requests.fetch_add(1, AtomicOrdering::SeqCst);
+                            let mut slice = payload[start..=end].to_vec();
+                            if matches!(behavior, MockBehavior::CorruptLastByte)
+                                && end + 1 == payload.len()
+                            {
+                                *slice.last_mut().unwrap() ^= 0xFF;
+                            }
+                            let etag = if matches!(behavior, MockBehavior::ChangeEtagAfterFirst)
+                                && start > 0
+                            {
+                                "\"etag-v2\""
+                            } else {
+                                "\"etag-v1\""
+                            };
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len(),
+                                slice.len()
+                            );
+                            let _ = socket.write_all(header.as_bytes()).await;
+                            if matches!(behavior, MockBehavior::TruncateSecondChunkOnce)
+                                && count >= 1
+                                && !truncated_once.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                let _ = socket.write_all(&slice[..slice.len() / 2]).await;
+                                return;
+                            }
+                            let _ = socket.write_all(&slice).await;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/asset"), range_requests, handle)
+    }
+
+    #[tokio::test]
+    async fn multipart_download_reassembles_concurrent_ranges_and_verifies_hash() {
+        let payload = test_payload(64 * 1024 + 333);
+        let expected_hash = sha256_of(&payload);
+        let (url, range_requests, server) =
+            spawn_mock_server(payload.clone(), MockBehavior::Normal).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("installer.partial");
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        let progress = Arc::new(tx);
+
+        download_asset_to_file(
+            &test_http_client(),
+            &url,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &progress,
+            test_multipart_config(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        assert!(range_requests.load(AtomicOrdering::SeqCst) >= 8);
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+        assert_eq!(
+            *rx.borrow(),
+            DownloadProgress {
+                downloaded_bytes: payload.len() as u64,
+                total_bytes: payload.len() as u64,
+            }
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_download_falls_back_when_server_returns_full_200() {
+        let payload = test_payload(24 * 1024 + 19);
+        let expected_hash = sha256_of(&payload);
+        let (url, range_requests, server) =
+            spawn_mock_server(payload.clone(), MockBehavior::IgnoreRange).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("installer.partial");
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        let progress = Arc::new(tx);
+
+        download_asset_to_file(
+            &test_http_client(),
+            &url,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &progress,
+            test_multipart_config(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(range_requests.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+        assert_eq!(rx.borrow().downloaded_bytes, payload.len() as u64);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_download_retries_truncated_chunk_and_recovers() {
+        let payload = test_payload(32 * 1024 + 77);
+        let expected_hash = sha256_of(&payload);
+        let (url, _, server) =
+            spawn_mock_server(payload.clone(), MockBehavior::TruncateSecondChunkOnce).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("installer.partial");
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        let progress = Arc::new(tx);
+
+        download_asset_to_file(
+            &test_http_client(),
+            &url,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &progress,
+            test_multipart_config(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+        assert_eq!(rx.borrow().downloaded_bytes, payload.len() as u64);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_download_refreshes_expired_redirect_url_on_403() {
+        let payload = test_payload(32 * 1024 + 55);
+        let expected_hash = sha256_of(&payload);
+        let (url, _, server) =
+            spawn_mock_server(payload.clone(), MockBehavior::ExpireRedirectAfterFirst).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("installer.partial");
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        let progress = Arc::new(tx);
+
+        download_asset_to_file(
+            &test_http_client(),
+            &url,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &progress,
+            test_multipart_config(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+        assert_eq!(rx.borrow().downloaded_bytes, payload.len() as u64);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_download_rejects_corrupted_bytes_and_etag_change() {
+        let payload = test_payload(24 * 1024 + 11);
+        let expected_hash = sha256_of(&payload);
+
+        let (url, _, server) =
+            spawn_mock_server(payload.clone(), MockBehavior::CorruptLastByte).await;
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("corrupt.partial");
+        let (tx, _) = watch::channel(DownloadProgress::default());
+        let err = download_asset_to_file(
+            &test_http_client(),
+            &url,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &Arc::new(tx),
+            test_multipart_config(),
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, UpdateError::ChecksumMismatch), "{err:?}");
+        server.abort();
+
+        let (url, _, server) =
+            spawn_mock_server(payload.clone(), MockBehavior::ChangeEtagAfterFirst).await;
+        let partial = dir.path().join("etag.partial");
+        let (tx, _) = watch::channel(DownloadProgress::default());
+        let err = download_asset_to_file(
+            &test_http_client(),
+            &url,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &Arc::new(tx),
+            test_multipart_config(),
+            |_| true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, UpdateError::InvalidRelease(_)), "{err:?}");
+        server.abort();
     }
 }
