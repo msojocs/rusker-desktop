@@ -97,6 +97,12 @@ impl RuntimeHostService {
         })
     }
 
+    /// Subscribes to push notifications emitted whenever Resource Saver, LAN
+    /// forwarding, or automatic engine recovery state changes.
+    pub fn subscribe_status(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.host.subscribe_status()
+    }
+
     /// Updates the Resource Saver configuration; takes effect immediately.
     pub fn set_resource_saver(&self, settings: &ResourceSaverSettings) {
         self.host.resource_saver().configure(settings);

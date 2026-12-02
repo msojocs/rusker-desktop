@@ -7,7 +7,10 @@ use crate::ui::{
 };
 use gpui_kit::{component::scroll::ScrollableElement as _, Context};
 use rusker_desktop::{
-    engine::{StatsCache, StatsHistory, STATS_SAMPLE_INTERVAL},
+    engine::{
+        ContainerInspectFields, ContainerPortBinding, StatsCache, StatsHistory,
+        STATS_SAMPLE_INTERVAL,
+    },
     model::{Revision, VolumeEntryKind},
     volume::DirectoryListing,
 };
@@ -141,89 +144,26 @@ impl DirectoryCache {
     }
 }
 
-#[derive(Default)]
-struct InspectFields {
-    env: Vec<(String, String)>,
-    ports: Vec<(String, String)>,
-}
-
-fn inspect_fields(json: &str) -> Result<InspectFields, serde_json::Error> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
-    let env = value
-        .pointer("/Config/Env")
-        .and_then(|env| env.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| entry.as_str())
-        .map(|entry| {
-            let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
-            (name.to_string(), value.to_string())
+fn format_inspect_port_bindings(bindings: &[ContainerPortBinding]) -> String {
+    if bindings.is_empty() {
+        return t!("container_detail.unbound").into_owned();
+    }
+    bindings
+        .iter()
+        .map(|binding| {
+            let host_port = binding
+                .host_port
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| t!("container_detail.auto_assigned").into_owned());
+            if binding.host_ip.contains(':') {
+                format!("[{}]:{host_port}", binding.host_ip)
+            } else {
+                format!("{}:{host_port}", binding.host_ip)
+            }
         })
-        .collect();
-    let mut ports = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for pointer in [
-        "/Config/ExposedPorts",
-        "/HostConfig/PortBindings",
-        "/NetworkSettings/Ports",
-    ] {
-        if let Some(object) = value.pointer(pointer).and_then(|ports| ports.as_object()) {
-            for port in object.keys() {
-                ports.entry(port.clone()).or_default();
-            }
-        }
-    }
-    for (port, bindings) in &mut ports {
-        // Prefer the daemon's actual bindings (including dynamically allocated
-        // host ports), falling back to configured bindings for stopped containers.
-        let runtime = value
-            .pointer("/NetworkSettings/Ports")
-            .and_then(|ports| ports.get(port))
-            .and_then(|bindings| bindings.as_array())
-            .filter(|bindings| !bindings.is_empty());
-        let configured = value
-            .pointer("/HostConfig/PortBindings")
-            .and_then(|ports| ports.get(port))
-            .and_then(|bindings| bindings.as_array());
-        for binding in runtime.or(configured).into_iter().flatten() {
-            let Some(host_port) = binding.get("HostPort").and_then(|port| port.as_str()) else {
-                continue;
-            };
-            let host_port = if host_port.is_empty() || host_port == "0" {
-                t!("container_detail.auto_assigned").into_owned()
-            } else {
-                host_port.to_string()
-            };
-            let ip = binding
-                .get("HostIp")
-                .and_then(|ip| ip.as_str())
-                .filter(|ip| !ip.is_empty())
-                .unwrap_or("0.0.0.0");
-            let address = if ip.contains(':') {
-                format!("[{ip}]:{host_port}")
-            } else {
-                format!("{ip}:{host_port}")
-            };
-            if !bindings.contains(&address) {
-                bindings.push(address);
-            }
-        }
-    }
-    Ok(InspectFields {
-        env,
-        ports: ports
-            .into_iter()
-            .map(|(port, bindings)| {
-                (
-                    port,
-                    if bindings.is_empty() {
-                        t!("container_detail.unbound").into_owned()
-                    } else {
-                        bindings.join(", ")
-                    },
-                )
-            })
-            .collect(),
-    })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Default)]
@@ -234,7 +174,7 @@ pub(super) struct ContainerTools {
     inspect_revision: Revision,
     inspect_task: Option<Task<()>>,
     inspect_view: Option<Entity<crate::ui::json_view::JsonView>>,
-    inspect_fields: Option<InspectFields>,
+    inspect_fields: Option<ContainerInspectFields>,
     shell_connecting: bool,
     shell_error: Option<String>,
     shell_task: Option<Task<()>>,
@@ -356,18 +296,11 @@ impl RuskerApp {
                 }
                 this.container_tools.inspect_loading = false;
                 match result {
-                    Ok(json) => match inspect_fields(&json) {
-                        Ok(fields) => {
-                            this.container_tools.inspect_fields = Some(fields);
-                            this.container_tools.inspect_view =
-                                Some(cx.new(|_| crate::ui::json_view::JsonView::new(json)));
-                        }
-                        Err(error) => {
-                            this.container_tools.inspect_error = Some(
-                                t!("container_detail.parse_failed", error = error).into_owned(),
-                            )
-                        }
-                    },
+                    Ok(detail) => {
+                        this.container_tools.inspect_fields = Some(detail.fields);
+                        this.container_tools.inspect_view =
+                            Some(cx.new(|_| crate::ui::json_view::JsonView::new(detail.raw_json)));
+                    }
                     Err(error) => this.container_tools.inspect_error = Some(error.to_string()),
                 }
                 cx.notify();
@@ -493,7 +426,8 @@ impl RuskerApp {
                 t!("container_detail.exposed_ports").into(),
                 t!("container_detail.bound_ports").into(),
             ));
-        for (exposed, bound) in &fields.ports {
+        for (exposed, bindings) in &fields.ports {
+            let bound = format_inspect_port_bindings(bindings);
             ports = ports.child(
                 div()
                     .flex()
@@ -505,7 +439,7 @@ impl RuskerApp {
                     .text_sm()
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(div().w(px(220.)).flex_shrink_0().child(exposed.clone()))
-                    .child(div().flex_1().min_w_0().child(bound.clone())),
+                    .child(div().flex_1().min_w_0().child(bound)),
             );
         }
         if fields.ports.is_empty() {
@@ -1302,11 +1236,15 @@ mod tests {
 
     #[test]
     fn inspect_fields_preserve_env_values_and_resolve_port_bindings() {
-        let fields = super::inspect_fields(&serde_json::json!({
-            "Config": {"Env": ["TOKEN=a=b", "EMPTY=", "BARE"], "ExposedPorts": {"80/tcp": {}, "53/udp": {}}},
-            "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "0"}], "443/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8443"}]}},
-            "NetworkSettings": {"Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32768"}, {"HostIp": "::", "HostPort": "32768"}], "53/udp": null}}
-        }).to_string()).unwrap();
+        let fields = rusker_desktop::engine::parse_inspect_fields(
+            &serde_json::json!({
+                "Config": {"Env": ["TOKEN=a=b", "EMPTY=", "BARE"], "ExposedPorts": {"80/tcp": {}, "53/udp": {}}},
+                "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "0"}], "443/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8443"}]}},
+                "NetworkSettings": {"Ports": {"80/tcp": [{"HostIp": "0.0.0.0", "HostPort": "32768"}, {"HostIp": "::", "HostPort": "32768"}], "53/udp": null}}
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert_eq!(
             fields.env,
             [
@@ -1315,23 +1253,32 @@ mod tests {
                 ("BARE".into(), "".into())
             ]
         );
-        assert!(fields
+        let formatted: Vec<(String, String)> = fields
             .ports
-            .contains(&("80/tcp".into(), "0.0.0.0:32768, [::]:32768".into())));
-        assert!(fields.ports.contains(&("53/udp".into(), "Unbound".into())));
-        assert!(fields
-            .ports
-            .contains(&("443/tcp".into(), "127.0.0.1:8443".into())));
+            .iter()
+            .map(|(port, bindings)| (port.clone(), super::format_inspect_port_bindings(bindings)))
+            .collect();
+        assert!(formatted.contains(&("80/tcp".into(), "0.0.0.0:32768, [::]:32768".into())));
+        assert!(formatted.contains(&("53/udp".into(), "Unbound".into())));
+        assert!(formatted.contains(&("443/tcp".into(), "127.0.0.1:8443".into())));
     }
 
     #[test]
     fn inspect_fields_handle_missing_data_and_pending_dynamic_ports() {
-        let fields = super::inspect_fields("{}").unwrap();
+        let fields = rusker_desktop::engine::parse_inspect_fields("{}").unwrap();
         assert!(fields.env.is_empty());
         assert!(fields.ports.is_empty());
-        let fields = super::inspect_fields(r#"{"HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}]}},"NetworkSettings":{"Ports":{"80/tcp":null}}}"#).unwrap();
+        let fields = rusker_desktop::engine::parse_inspect_fields(
+            r#"{"HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}]}},"NetworkSettings":{"Ports":{"80/tcp":null}}}"#,
+        )
+        .unwrap();
+        let formatted: Vec<(String, String)> = fields
+            .ports
+            .iter()
+            .map(|(port, bindings)| (port.clone(), super::format_inspect_port_bindings(bindings)))
+            .collect();
         assert_eq!(
-            fields.ports,
+            formatted,
             [("80/tcp".into(), "0.0.0.0:Auto-assigned".into())]
         );
     }

@@ -20,13 +20,24 @@ use super::{settings_label, PointerCursor as _, RuskerApp};
 use crate::ui::{button, muted};
 
 impl RuskerApp {
-    /// Re-reads the CLI's current context for the settings page.
-    pub(super) fn load_docker_context(&mut self) {
-        self.docker_context = Some(
-            docker_client_config_path()
-                .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
-                .and_then(|path| current_context(&path)),
-        );
+    /// Re-reads the CLI's current context on a background thread for the
+    /// settings page.
+    pub(super) fn load_docker_context(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    docker_client_config_path()
+                        .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
+                        .and_then(|path| current_context(&path))
+                })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                this.docker_context = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Called whenever the engine connects; asks at most once per session,
@@ -39,121 +50,177 @@ impl RuskerApp {
             return;
         }
         self.docker_context_prompted = true;
-        self.load_docker_context();
-        let Some(Ok(CliContext::Other(current))) = self.docker_context.clone() else {
-            return;
-        };
-        let title = t!("docker_context_ui.prompt.title").into_owned();
-        let description = t!(
-            "docker_context_ui.prompt.description",
-            current = current,
-            context = RUSKER_CONTEXT,
-            host = MANAGED_DOCKER_HOST
-        )
-        .into_owned();
-        let weak = cx.weak_entity();
         let window = self.window_handle;
-        cx.defer(move |cx| {
-            _ = window.update(cx, |_, window, cx| {
-                window.open_alert_dialog(cx, move |dialog, _, _| {
-                    let skip = weak.clone();
-                    let switch = weak.clone();
-                    dialog
-                        .title(title.clone())
-                        .description(description.clone())
-                        .footer(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    button("docker-context-skip")
-                                        .ghost()
-                                        .label(t!("docker_context_ui.prompt.dont_ask"))
-                                        .on_click(move |_, window, cx| {
-                                            _ = skip.update(cx, |this, cx| {
-                                                this.skip_docker_context_prompt(cx);
-                                            });
-                                            window.close_dialog(cx);
-                                        }),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    button("docker-context-later")
-                                        .outline()
-                                        .label(t!("docker_context_ui.prompt.later"))
-                                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                                )
-                                .child(
-                                    button("docker-context-switch")
-                                        .primary()
-                                        .label(t!("docker_context_ui.prompt.switch"))
-                                        .on_click(move |_, window, cx| {
-                                            _ = switch.update(cx, |this, cx| {
-                                                this.switch_docker_context(cx);
-                                            });
-                                            window.close_dialog(cx);
-                                        }),
-                                ),
-                        )
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    docker_client_config_path()
+                        .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
+                        .and_then(|path| current_context(&path))
+                })
+                .await;
+            let current = match this.update(cx, |this, cx| {
+                this.docker_context = Some(result.clone());
+                cx.notify();
+                match result {
+                    Ok(CliContext::Other(current)) => Some(current),
+                    _ => None,
+                }
+            }) {
+                Ok(Some(current)) => current,
+                _ => return,
+            };
+            let title = t!("docker_context_ui.prompt.title").into_owned();
+            let description = t!(
+                "docker_context_ui.prompt.description",
+                current = current,
+                context = RUSKER_CONTEXT,
+                host = MANAGED_DOCKER_HOST
+            )
+            .into_owned();
+            let weak = this.clone();
+            cx.update(|cx| {
+                _ = window.update(cx, |_, window, cx| {
+                    window.open_alert_dialog(cx, move |dialog, _, _| {
+                        let skip = weak.clone();
+                        let switch = weak.clone();
+                        dialog
+                            .title(title.clone())
+                            .description(description.clone())
+                            .footer(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        button("docker-context-skip")
+                                            .ghost()
+                                            .label(t!("docker_context_ui.prompt.dont_ask"))
+                                            .on_click(move |_, window, cx| {
+                                                _ = skip.update(cx, |this, cx| {
+                                                    this.skip_docker_context_prompt(cx);
+                                                });
+                                                window.close_dialog(cx);
+                                            }),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        button("docker-context-later")
+                                            .outline()
+                                            .label(t!("docker_context_ui.prompt.later"))
+                                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    )
+                                    .child(
+                                        button("docker-context-switch")
+                                            .primary()
+                                            .label(t!("docker_context_ui.prompt.switch"))
+                                            .on_click(move |_, window, cx| {
+                                                _ = switch.update(cx, |this, cx| {
+                                                    this.switch_docker_context(cx);
+                                                });
+                                                window.close_dialog(cx);
+                                            }),
+                                    ),
+                            )
+                    });
                 });
             });
-        });
+        })
+        .detach();
     }
 
     fn switch_docker_context(&mut self, cx: &mut Context<Self>) {
-        let result = docker_client_config_path()
-            .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
-            .and_then(|path| use_rusker_context(&path, MANAGED_DOCKER_HOST));
-        match result {
-            Ok(()) => self.notify_success(
-                t!(
-                    "docker_context_ui.notice.switched",
-                    context = RUSKER_CONTEXT
-                ),
-                cx,
-            ),
-            Err(error) => self.notify_error(
-                t!("docker_context_ui.error.switch_failed", error = error),
-                cx,
-            ),
-        }
-        self.load_docker_context();
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (result, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = docker_client_config_path()
+                        .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
+                        .and_then(|path| use_rusker_context(&path, MANAGED_DOCKER_HOST));
+                    let refreshed = docker_client_config_path()
+                        .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
+                        .and_then(|path| current_context(&path));
+                    (outcome, refreshed)
+                })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.notify_success(
+                        t!(
+                            "docker_context_ui.notice.switched",
+                            context = RUSKER_CONTEXT
+                        ),
+                        cx,
+                    ),
+                    Err(error) => this.notify_error(
+                        t!("docker_context_ui.error.switch_failed", error = error),
+                        cx,
+                    ),
+                }
+                this.docker_context = Some(refreshed);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn restore_docker_context(&mut self, cx: &mut Context<Self>) {
-        let result = docker_client_config_path()
-            .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
-            .and_then(|path| restore_previous_context(&path));
-        match result {
-            Ok(previous) => self.notify_success(
-                t!("docker_context_ui.notice.restored", context = previous),
-                cx,
-            ),
-            Err(error) => self.notify_error(
-                t!("docker_context_ui.error.restore_failed", error = error),
-                cx,
-            ),
-        }
-        self.load_docker_context();
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (result, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let outcome = docker_client_config_path()
+                        .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
+                        .and_then(|path| restore_previous_context(&path));
+                    let refreshed = docker_client_config_path()
+                        .ok_or_else(|| t!("docker_context_ui.error.config_dir").into_owned())
+                        .and_then(|path| current_context(&path));
+                    (outcome, refreshed)
+                })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(previous) => this.notify_success(
+                        t!("docker_context_ui.notice.restored", context = previous),
+                        cx,
+                    ),
+                    Err(error) => this.notify_error(
+                        t!("docker_context_ui.error.restore_failed", error = error),
+                        cx,
+                    ),
+                }
+                this.docker_context = Some(refreshed);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// Persists "don't ask again" without touching other unsaved edits.
+    /// Persists "don't ask again" off the UI thread without touching other unsaved edits.
     fn skip_docker_context_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = &self.settings_ui.store else {
+        let Some(store) = self.settings_ui.store.clone() else {
             return;
         };
         let mut saved = self.settings.clone();
         saved.skip_docker_context_prompt = true;
-        match store.save(&saved) {
-            Ok(()) => {
-                self.settings = saved;
-                self.settings_ui.draft.skip_docker_context_prompt = true;
-            }
-            Err(error) => self.notify_error(error.to_string(), cx),
-        }
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let to_save = saved.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.save(&to_save) })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.settings = saved;
+                        this.settings_ui.draft.skip_docker_context_prompt = true;
+                    }
+                    Err(error) => this.notify_error(error.to_string(), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// "Docker CLI" row of the Docker Engine settings section.

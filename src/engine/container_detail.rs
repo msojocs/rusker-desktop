@@ -77,6 +77,101 @@ pub struct ContainerStats {
     pub pids: u64,
 }
 
+/// One host port binding extracted from a container's inspect metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerPortBinding {
+    pub host_ip: String,
+    /// `None` when the host port is dynamic / auto-assigned (`""` or `"0"`).
+    pub host_port: Option<String>,
+}
+
+/// Structured fields extracted from Docker's container inspect response so the
+/// UI never parses raw Docker Engine JSON schemas directly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerInspectFields {
+    pub env: Vec<(String, String)>,
+    pub ports: Vec<(String, Vec<ContainerPortBinding>)>,
+}
+
+/// Full inspect payload (formatted JSON + parsed structured summary).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerInspectDetail {
+    pub raw_json: String,
+    pub fields: ContainerInspectFields,
+}
+
+pub(super) fn inspect_detail(
+    inspect: &bollard::models::ContainerInspectResponse,
+) -> Result<ContainerInspectDetail, serde_json::Error> {
+    let raw_json = serde_json::to_string_pretty(inspect)?;
+    let fields = parse_inspect_fields(&raw_json)?;
+    Ok(ContainerInspectDetail { raw_json, fields })
+}
+
+pub fn parse_inspect_fields(json: &str) -> Result<ContainerInspectFields, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    let env = value
+        .pointer("/Config/Env")
+        .and_then(|env| env.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str())
+        .map(|entry| {
+            let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
+            (name.to_string(), value.to_string())
+        })
+        .collect();
+    let mut ports = std::collections::BTreeMap::<String, Vec<ContainerPortBinding>>::new();
+    for pointer in [
+        "/Config/ExposedPorts",
+        "/HostConfig/PortBindings",
+        "/NetworkSettings/Ports",
+    ] {
+        if let Some(object) = value.pointer(pointer).and_then(|ports| ports.as_object()) {
+            for port in object.keys() {
+                ports.entry(port.clone()).or_default();
+            }
+        }
+    }
+    for (port, bindings) in &mut ports {
+        // Prefer the daemon's actual bindings (including dynamically allocated
+        // host ports), falling back to configured bindings for stopped containers.
+        let runtime = value
+            .pointer("/NetworkSettings/Ports")
+            .and_then(|ports| ports.get(port))
+            .and_then(|bindings| bindings.as_array())
+            .filter(|bindings| !bindings.is_empty());
+        let configured = value
+            .pointer("/HostConfig/PortBindings")
+            .and_then(|ports| ports.get(port))
+            .and_then(|bindings| bindings.as_array());
+        for binding in runtime.or(configured).into_iter().flatten() {
+            let Some(host_port) = binding.get("HostPort").and_then(|port| port.as_str()) else {
+                continue;
+            };
+            let host_port = if host_port.is_empty() || host_port == "0" {
+                None
+            } else {
+                Some(host_port.to_string())
+            };
+            let host_ip = binding
+                .get("HostIp")
+                .and_then(|ip| ip.as_str())
+                .filter(|ip| !ip.is_empty())
+                .unwrap_or("0.0.0.0")
+                .to_string();
+            let entry = ContainerPortBinding { host_ip, host_port };
+            if !bindings.contains(&entry) {
+                bindings.push(entry);
+            }
+        }
+    }
+    Ok(ContainerInspectFields {
+        env,
+        ports: ports.into_iter().collect(),
+    })
+}
+
 /// One background polling cycle; timestamps are captured at sample completion,
 /// not when the slowest container in the batch finishes.
 pub struct ContainerStatsBatch {

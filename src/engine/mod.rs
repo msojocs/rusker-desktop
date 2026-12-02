@@ -6,7 +6,10 @@ mod pull;
 mod replace;
 mod stats_history;
 
-pub use container_detail::{ContainerShell, ContainerStats, ContainerStatsBatch};
+pub use container_detail::{
+    parse_inspect_fields, ContainerInspectDetail, ContainerInspectFields, ContainerPortBinding,
+    ContainerShell, ContainerStats, ContainerStatsBatch,
+};
 pub use docker::{
     DesktopContainer, DesktopImportProgress, DesktopImportReport, DesktopImportSource,
 };
@@ -251,8 +254,12 @@ impl EngineService {
         })
     }
 
-    /// Full Docker inspect response as formatted JSON, also available for stopped containers.
-    pub fn container_inspect(&self, id: String) -> JoinHandle<Result<String, EngineError>> {
+    /// Full Docker inspect response (formatted JSON + parsed structured summary),
+    /// also available for stopped containers.
+    pub fn container_inspect(
+        &self,
+        id: String,
+    ) -> JoinHandle<Result<ContainerInspectDetail, EngineError>> {
         self.spawn_engine(move |engine| async move { engine.container_inspect(&id).await })
     }
 

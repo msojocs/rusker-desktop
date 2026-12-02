@@ -109,9 +109,17 @@ pub struct LanForwardState {
 pub struct LanForwardStatus {
     state: Mutex<LanForwardState>,
     host_networking: AtomicBool,
+    on_change: Mutex<Option<std::sync::Arc<tokio::sync::watch::Sender<u64>>>>,
 }
 
 impl LanForwardStatus {
+    pub(crate) fn with_notifier(notifier: std::sync::Arc<tokio::sync::watch::Sender<u64>>) -> Self {
+        Self {
+            on_change: Mutex::new(Some(notifier)),
+            ..Self::default()
+        }
+    }
+
     pub fn get(&self) -> LanForwardState {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -129,7 +137,22 @@ impl LanForwardStatus {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn update(&self, change: impl FnOnce(&mut LanForwardState)) {
-        change(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()));
+        let changed = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before = state.clone();
+            change(&mut state);
+            *state != before
+        };
+        if changed {
+            if let Some(tx) = self
+                .on_change
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                tx.send_modify(|version| *version = version.wrapping_add(1));
+            }
+        }
     }
 }
 

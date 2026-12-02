@@ -428,14 +428,17 @@ impl DockerEngine {
         failures
     }
 
-    pub async fn container_inspect(&self, id: &str) -> Result<String, EngineError> {
+    pub async fn container_inspect(
+        &self,
+        id: &str,
+    ) -> Result<super::ContainerInspectDetail, EngineError> {
         let inspect = with_timeout(
             &t!("engine.action.read_container_detail"),
             REQUEST_TIMEOUT,
             self.client.inspect_container(id, None),
         )
         .await?;
-        serde_json::to_string_pretty(&inspect).map_err(|error| {
+        super::container_detail::inspect_detail(&inspect).map_err(|error| {
             EngineError::operation(t!("engine.action.format_container_detail"), error)
         })
     }

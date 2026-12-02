@@ -328,7 +328,7 @@ pub struct RuskerApp {
     /// number of completed restarts (a change means: reconnect).
     recovery: EngineRecovery,
     recovery_generation: u64,
-    _saver_watch_task: Task<()>,
+    _saver_watch_task: Option<Task<()>>,
     runtime_host: Option<RuntimeHostService>,
     runtime_snapshot: RuntimeHostSnapshot,
     runtime_busy: Option<String>,
@@ -367,19 +367,6 @@ impl RuskerApp {
         let replace_image_input = cx.new(|cx| InputState::new(window, cx));
         let replace_tag_input = cx.new(|cx| InputState::new(window, cx));
         let volume_name_input = cx.new(|cx| InputState::new(window, cx));
-        let saver_watch_task = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
-            if this
-                .update(cx, |this, cx| {
-                    this.sync_resource_saver(cx);
-                    this.sync_lan_forward(cx);
-                    this.sync_engine_recovery(cx);
-                })
-                .is_err()
-            {
-                break;
-            }
-        });
         let subscription = cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -434,6 +421,23 @@ impl RuskerApp {
             },
             None => (None, runtime_init_error),
         };
+        let saver_watch_task = runtime_host.as_ref().map(|host| {
+            let mut status_rx = host.subscribe_status();
+            cx.spawn(async move |this, cx| {
+                while status_rx.changed().await.is_ok() {
+                    if this
+                        .update(cx, |this, cx| {
+                            this.sync_resource_saver(cx);
+                            this.sync_lan_forward(cx);
+                            this.sync_engine_recovery(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
         // Like Docker Desktop, quitting the app stops the engine it owns.
         // Normally `request_quit` already did so with an animation; this is
         // the fallback for other quit paths (e.g. OS logoff). Runs
@@ -741,7 +745,7 @@ impl RuskerApp {
         if page == Page::Settings {
             self.refresh_runtime_host(cx);
             if self.manages_engine() {
-                self.load_docker_context();
+                self.load_docker_context(cx);
             }
             // Keep unsaved edits; otherwise pick up the current file.
             if self.daemon_pending(cx).is_none() {

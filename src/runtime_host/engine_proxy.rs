@@ -108,6 +108,9 @@ impl EngineProxyState {
 
     #[cfg_attr(not(windows), allow(dead_code))]
     fn set_error(&self, message: Option<String>) {
+        if let Some(detail) = &message {
+            crate::diagnostics::log_error("runtime_host.engine_proxy", detail);
+        }
         *self.error.lock().unwrap_or_else(|p| p.into_inner()) = message;
     }
 

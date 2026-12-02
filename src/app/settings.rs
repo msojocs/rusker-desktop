@@ -573,11 +573,11 @@ impl RuskerApp {
                 return;
             }
         };
-        if self.settings_ui.store.is_none() {
+        let Some(store) = self.settings_ui.store.clone() else {
             self.settings_ui.error = Some(t!("app.error.config_dir_settings").into());
             cx.notify();
             return;
-        }
+        };
 
         let plan = SettingsApplyPlan {
             integration_changes: integration_changes(
@@ -589,11 +589,43 @@ impl RuskerApp {
             apply_engine_config: self.manages_engine(),
         };
 
+        let container_proxy_changed = candidate.container_proxy != self.settings.container_proxy
+            || follows_other_proxy(candidate.container_proxy.mode);
+
         if !plan.needs_runtime() {
-            if self.persist_and_sync_settings(candidate, None) {
-                self.settings_ui.notice = Some(t!("app.notice.settings_saved_external").into());
-            }
+            self.settings_ui.applying = true;
+            self.settings_ui.error = None;
             cx.notify();
+            let to_save = candidate.clone();
+            self._runtime_task = Some(cx.spawn(async move |this, cx| {
+                let save_outcome = cx
+                    .background_executor()
+                    .spawn(async move {
+                        store.save(&to_save).map_err(|e| e.to_string())?;
+                        let proxy_err = if container_proxy_changed {
+                            sync_container_proxy(&to_save).err()
+                        } else {
+                            None
+                        };
+                        Ok::<_, String>(proxy_err)
+                    })
+                    .await;
+                _ = this.update(cx, |this, cx| {
+                    this.settings_ui.applying = false;
+                    match save_outcome {
+                        Ok(proxy_err) => {
+                            this.apply_saved_settings_in_memory(candidate, None, proxy_err);
+                            this.settings_ui.notice =
+                                Some(t!("app.notice.settings_saved_external").into());
+                        }
+                        Err(error) => {
+                            this.settings_ui.error = Some(error);
+                            this.settings_ui.notice = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
             return;
         }
 
@@ -698,42 +730,88 @@ impl RuskerApp {
                         }
                     }
                     Err(error) => {
-                        _ = this.update(cx, |this, cx| {
-                            if let Some(effective) = applied_integrations.take() {
-                                this.persist_partial_wsl_integrations(effective, warning.take());
-                            }
-                            this.runtime_busy = None;
-                            this.settings_ui.applying = false;
-                            this.settings_ui.notice = None;
-                            this.settings_ui.error =
-                                Some(t!("app.error.move_disk_failed", error = error).into());
-                            cx.notify();
-                        });
+                        let partial_to_save = this
+                            .update(cx, |this, cx| {
+                                let saved = applied_integrations.take().map(|effective| {
+                                    this.settings.wsl.integrations = effective.clone();
+                                    this.settings_ui.draft.wsl.integrations = effective;
+                                    if let Some(warning) = warning.take() {
+                                        this.settings_ui.warning = Some(warning);
+                                    }
+                                    this.settings.clone()
+                                });
+                                this.runtime_busy = None;
+                                this.settings_ui.applying = false;
+                                this.settings_ui.notice = None;
+                                this.settings_ui.error =
+                                    Some(t!("app.error.move_disk_failed", error = error).into());
+                                cx.notify();
+                                saved
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some(partial) = partial_to_save {
+                            let _ = cx
+                                .background_executor()
+                                .spawn(async move { store.save(&partial) })
+                                .await;
+                        }
                         return;
                     }
                 }
             }
 
+            // Persist settings and sync container proxy off the UI thread.
+            let to_save = candidate.clone();
+            let save_outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    store.save(&to_save).map_err(|e| e.to_string())?;
+                    let proxy_err = if container_proxy_changed {
+                        sync_container_proxy(&to_save).err()
+                    } else {
+                        None
+                    };
+                    Ok::<_, String>(proxy_err)
+                })
+                .await;
+
             let saved = this
-                .update(cx, |this, cx| {
-                    let ok = this.persist_and_sync_settings(candidate.clone(), warning.take());
-                    if !ok || !plan.apply_engine_config {
-                        this.runtime_busy = None;
-                        this.settings_ui.applying = false;
-                        if ok && !plan.apply_engine_config {
+                .update(cx, |this, cx| match save_outcome {
+                    Ok(proxy_err) => {
+                        this.apply_saved_settings_in_memory(
+                            candidate.clone(),
+                            warning.take(),
+                            proxy_err,
+                        );
+                        if !plan.apply_engine_config {
+                            this.runtime_busy = None;
+                            this.settings_ui.applying = false;
                             this.settings_ui.notice =
                                 Some(t!("app.notice.settings_saved_external").into());
+                            if disk_restarted_ready {
+                                this.refresh(cx);
+                            }
+                            cx.notify();
+                            return false;
                         }
+                        this.runtime_busy = Some(t!("app.busy.applying_engine").into());
+                        this.settings_ui.notice =
+                            Some(t!("app.notice.settings_saved_applying").into());
+                        cx.notify();
+                        true
+                    }
+                    Err(error) => {
+                        this.runtime_busy = None;
+                        this.settings_ui.applying = false;
+                        this.settings_ui.error = Some(error);
+                        this.settings_ui.notice = None;
                         if disk_restarted_ready {
                             this.refresh(cx);
                         }
                         cx.notify();
-                        return false;
+                        false
                     }
-                    this.runtime_busy = Some(t!("app.busy.applying_engine").into());
-                    this.settings_ui.notice = Some(t!("app.notice.settings_saved_applying").into());
-                    cx.notify();
-                    true
                 })
                 .unwrap_or(false);
             if !saved {
@@ -789,65 +867,25 @@ impl RuskerApp {
         }));
     }
 
-    /// Saves `candidate` to disk, updates live runtime settings and syncs the
-    /// container proxy. Returns whether saving succeeded.
-    fn persist_and_sync_settings(
+    /// Updates in-memory state and live runtime parameters after settings have
+    /// been saved on a background thread.
+    fn apply_saved_settings_in_memory(
         &mut self,
         candidate: AppSettings,
         warning: Option<String>,
-    ) -> bool {
-        let Some(store) = &self.settings_ui.store else {
-            return false;
-        };
-        match store.save(&candidate) {
-            Ok(()) => {
-                if let Some(host) = &self.runtime_host {
-                    host.set_resource_saver(&candidate.resource_saver);
-                    host.set_host_networking(candidate.network.host_networking);
-                    host.set_data_location(disk_location_setting(&candidate));
-                }
-                // Modes that follow other sources are re-resolved on every
-                // apply; the write is skipped when nothing changed.
-                let container_proxy_changed = candidate.container_proxy
-                    != self.settings.container_proxy
-                    || follows_other_proxy(candidate.container_proxy.mode);
-                self.settings = candidate.clone();
-                self.settings_ui.draft = candidate;
-                self.settings_ui.warning = warning;
-                self.settings_ui.error = None;
-                self.settings_ui.notice = Some(t!("app.notice.settings_saved").into());
-                if container_proxy_changed {
-                    if let Err(error) = sync_container_proxy(&self.settings) {
-                        self.settings_ui.error =
-                            Some(t!("app.error.saved_but", error = error).into());
-                    }
-                }
-                true
-            }
-            Err(error) => {
-                self.settings_ui.error = Some(error.to_string());
-                self.settings_ui.notice = None;
-                false
-            }
-        }
-    }
-
-    /// When WSL integrations were already applied to the OS before a later
-    /// step (such as moving the virtual disk) failed, record those effective
-    /// integrations so `settings.json` stays aligned with the system state.
-    fn persist_partial_wsl_integrations(
-        &mut self,
-        effective: BTreeMap<String, bool>,
-        warning: Option<String>,
+        proxy_sync_error: Option<String>,
     ) {
-        self.settings.wsl.integrations = effective.clone();
-        self.settings_ui.draft.wsl.integrations = effective;
-        if let Some(warning) = warning {
-            self.settings_ui.warning = Some(warning);
+        if let Some(host) = &self.runtime_host {
+            host.set_resource_saver(&candidate.resource_saver);
+            host.set_host_networking(candidate.network.host_networking);
+            host.set_data_location(disk_location_setting(&candidate));
         }
-        if let Some(store) = &self.settings_ui.store {
-            let _ = store.save(&self.settings);
-        }
+        self.settings = candidate.clone();
+        self.settings_ui.draft = candidate;
+        self.settings_ui.warning = warning;
+        self.settings_ui.error =
+            proxy_sync_error.map(|error| t!("app.error.saved_but", error = error).into());
+        self.settings_ui.notice = Some(t!("app.notice.settings_saved").into());
     }
 
     fn export_proxy_settings(&mut self, cx: &mut Context<Self>) {
@@ -858,29 +896,38 @@ impl RuskerApp {
             cx.notify();
             return;
         }
-        let Some(store) = &self.settings_ui.store else {
+        let Some(store) = self.settings_ui.store.clone() else {
             self.settings_ui.error = Some(t!("app.error.config_dir_proxy").into());
             cx.notify();
             return;
         };
 
-        match store.export_proxy(&proxy) {
-            Ok(path) => {
-                self.settings_ui.error = None;
-                self.settings_ui.notice = Some(
-                    t!(
-                        "app.notice.proxy_exported",
-                        path = path.display().to_string()
-                    )
-                    .into(),
-                );
-            }
-            Err(error) => {
-                self.settings_ui.error = Some(error.to_string());
-                self.settings_ui.notice = None;
-            }
-        }
-        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.export_proxy(&proxy) })
+                .await;
+            _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(path) => {
+                        this.settings_ui.error = None;
+                        this.settings_ui.notice = Some(
+                            t!(
+                                "app.notice.proxy_exported",
+                                path = path.display().to_string()
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(error) => {
+                        this.settings_ui.error = Some(error.to_string());
+                        this.settings_ui.notice = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn language_button(&self, preference: LanguagePreference, cx: &mut Context<Self>) -> Button {
