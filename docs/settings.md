@@ -11,18 +11,18 @@
 - 代理：Docker Engine 拉取代理开关、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`；Engine 不由 Rusker 管理时可导出 `daemon.json` 的 `proxies` 片段。
 - WSL 集成（仅 Windows）：其他 WSL2 发行版的 Docker CLI 集成开关，点击“应用”后生效。
 - Docker Engine（仅 Windows）：编辑受管 Engine 的 `daemon.json`；查看 Docker CLI 当前上下文，切换到 `rusker` 或切回之前的上下文（立即生效，无需点击“应用”，见 [WSL2 文档](wsl2.md)）。
-- 容器导入（仅 Windows）：选择 Docker Desktop 或 Rancher Desktop 来源，扫描其 Linux 容器，勾选已停止且符合条件的容器，确认后复制到 Rusker 管理的 Engine；显示实时进度和完整逐项结果。此操作独立于设置草稿，无需点击“应用”。
+- 容器导入（仅 Windows）：选择 Docker Desktop 或 Rancher Desktop 来源，扫描其 Linux 容器，勾选已停止且符合条件的容器，确认后复制到 Rusker 管理的 Engine；显示实时进度和完整逐项结果。导入说明默认收起，点击标题右侧的问号图标以浮层查看。此操作独立于设置草稿，无需点击“应用”。
 
 ### 从 Docker Desktop / Rancher Desktop 导入容器
 
-这是**复制导入**，不是迁移、同步或接管 Docker Desktop。源容器及原卷数据保持不变。导入复制容器的 rootfs（包含容器文件系统中的更改）、配置和本地卷数据；得到的是扁平化的文件系统镜像，**不保留原镜像分层历史**。不会覆盖目标同名容器，也不会自动启动新容器。
+这是**复制导入**，不是迁移、同步或接管 Docker Desktop。源容器及原卷数据保持不变。导入复制容器使用的**原始镜像**（含分层与标签，相当于 `docker save`/`docker load`）、容器配置和本地卷数据，然后在目标 Engine 中基于原始镜像重建容器。**不导出容器文件系统**：数据应保存在命名卷或 bind 挂载中，写在容器可写层（卷之外）的更改不会迁移。目标已有同标签镜像时，仅在分层内容一致时直接复用；内容不同则阻止导入，不会覆盖。源容器镜像的原标签已被重新拉取或改指其他镜像时，会改用仍指向该镜像的其他标签；完全没有标签的镜像会阻止导入，请先在源引擎中为其打标签。不会覆盖目标同名容器，也不会自动启动新容器。
 
 1. 启动源桌面引擎：Docker Desktop 使用 Linux 容器；Rancher Desktop 在 Container Engine 中选择 **dockerd (moby)**（不支持 containerd/nerdctl 后端）。停止要导入的源容器，在导入结束前不要重新启动或修改这些容器及其卷数据。
 2. 在 Rusker 的“设置 → 容器导入”中选择 Docker Desktop 或 Rancher Desktop，然后点击对应的扫描按钮。切换来源会清除此前的扫描、勾选和结果，必须重新扫描；扫描或导入中禁止切换来源。扫描只读取源容器信息，不要求 Rusker 的目标 Engine 已连接。扫描失败时，弹窗显示原因并保留已有列表和勾选，可以修复源引擎状态后重新扫描。
 
    Rancher Desktop 使用 Windows 的 `npipe:////./pipe/docker_engine`。该管道可能被其他桌面引擎占用，因此 Rusker 会通过 `wsl.exe --distribution rancher-desktop --exec docker --host unix:///var/run/docker.sock info --format {{.ID}}` 读取 Rancher 自身的 daemon ID，与管道返回的 ID 比较；不一致或无法验证时拒绝扫描和导入。不会依赖当前 Docker context 或 `DOCKER_HOST`，也不会回退到其他引擎。Docker Desktop 与 Rancher Desktop 同时运行导致管道冲突时，请先退出占用管道的其他引擎。
 3. 列表显示源容器名称、完整 ID、镜像和状态。不符合条件的容器不能勾选，并显示具体阻止原因；可逐项勾选或全选可导入项。停止源容器或解决依赖后，需要重新扫描。
-4. 确认 Rusker 的受管 Engine 已启动并连接，目标磁盘有足够空间；rootfs 归档还会临时占用系统盘空间，系统盘也必须预留空间。设置了 `DOCKER_HOST` 的外部 Engine 不支持作为导入目标。运行环境操作、设置应用、扫描或其他 Engine 修改尚未结束时不能开始导入。
+4. 确认 Rusker 的受管 Engine 已启动并连接，目标磁盘有足够空间；镜像归档还会临时占用系统盘空间，系统盘也必须预留空间。设置了 `DOCKER_HOST` 的外部 Engine 不支持作为导入目标。运行环境操作、设置应用、扫描或其他 Engine 修改尚未结束时不能开始导入。
 5. 点击“导入所选”，核对确认对话框中的容器列表、复制范围与限制后确认。导入可能耗时较长，页面持续显示后端进度。
 6. 完成后，进度弹窗切换为成功与失败的**完整逐项结果**，需手动关闭；结果和错误仅在弹窗显示，不在设置页或通知中重复展示。目标列表会在成功、部分失败或整体错误后刷新。成功创建的容器保持停止，请在容器页检查后手动启动。失败（包括部分失败）后保留来源列表和勾选，重试前请检查目标容器和卷，已有同名容器或 Compose 项目仍会阻止重复导入；全部成功后清空来源列表，再次导入前需要重新扫描。
 

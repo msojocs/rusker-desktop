@@ -14,6 +14,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         input::{Editor, EditorState, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
+        popover::Popover,
         slider::{Slider, SliderEvent, SliderState},
         switch::Switch,
         ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -1260,7 +1261,46 @@ impl RuskerApp {
                     .flex()
                     .flex_col()
                     .gap_5()
-                    .child(div().text_2xl().font_semibold().child(section.title()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_2xl().font_semibold().child(section.title()))
+                            .when(*section == SettingsSection::DesktopImport, |this| {
+                                let help_open = self.desktop_import.help_open;
+                                let weak = cx.weak_entity();
+                                this.child(
+                                    Popover::new("desktop-import-help-popover")
+                                        .open(help_open)
+                                        .on_open_change(move |open, _, cx| {
+                                            _ = weak.update(cx, |this, cx| {
+                                                this.desktop_import.help_open = *open;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .trigger(
+                                            button("desktop-import-help")
+                                                .ghost()
+                                                .small()
+                                                .icon(AssetIcon::CircleQuestionMark)
+                                                .tooltip(if help_open {
+                                                    t!("desktop_import.help.hide")
+                                                } else {
+                                                    t!("desktop_import.help.show")
+                                                })
+                                                .accessibility_label(if help_open {
+                                                    t!("desktop_import.help.hide").into_owned()
+                                                } else {
+                                                    t!("desktop_import.help.show").into_owned()
+                                                }),
+                                        )
+                                        .when(help_open, |this| {
+                                            this.child(self.render_desktop_import_help(cx))
+                                        }),
+                                )
+                            }),
+                    )
                     .child(body)
             })
             .collect::<Vec<_>>();
