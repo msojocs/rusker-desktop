@@ -350,9 +350,6 @@ engine.desktop.id_detail:
 engine.desktop.leftover_volume_cleanup_failed:
   en: "; failed to clean up the leftover volume %{target}: %{error}"
   zh-CN: "；残留卷 %{target} 清理失败：%{error}"
-engine.desktop.image_tag_unavailable:
-  en: "The source image reference %{image} has no repository tag to preserve. Import using an image name and tag."
-  zh-CN: "源镜像引用 %{image} 没有可保留的仓库标签，请使用镜像名称和标签导入。"
 engine.desktop.interrupted_hint:
   en: "; if the transfer was interrupted, check the target container and the imported image %{image}"
   zh-CN: "；如传输中断，请检查目标容器及导入镜像 %{image}"
@@ -386,30 +383,45 @@ engine.desktop.copy_volume_progress:
 engine.desktop.cleanup_temp_volume_archive:
   en: "Clean up the temporary volume archive"
   zh-CN: "清理临时卷归档"
-engine.desktop.copy_rootfs_progress:
-  en: "%{name}: copying the container filesystem (excluding image history)"
-  zh-CN: "%{name}：复制容器文件系统（不包含镜像历史）"
 engine.desktop.create_temp_archive:
   en: "Create a temporary archive"
   zh-CN: "创建临时归档"
-engine.desktop.export_container_fs:
-  en: "Export the container filesystem"
-  zh-CN: "导出容器文件系统"
 engine.desktop.write_temp_archive:
   en: "Write to the temporary archive"
   zh-CN: "写入临时归档"
-engine.desktop.read_source_image_platform:
-  en: "Read the source image platform"
-  zh-CN: "读取源镜像平台"
 engine.desktop.read_temp_archive:
   en: "Read the temporary archive"
   zh-CN: "读取临时归档"
-engine.desktop.import_fs_image:
-  en: "Import the filesystem image"
-  zh-CN: "导入文件系统镜像"
-engine.desktop.cleanup_temp_container_archive:
-  en: "Clean up the temporary container archive"
-  zh-CN: "清理临时容器归档"
+engine.desktop.read_source_image:
+  en: "Read the source image"
+  zh-CN: "读取源镜像"
+engine.desktop.import_image:
+  en: "Import the image"
+  zh-CN: "导入镜像"
+engine.desktop.image_untagged:
+  en: "The image used by the container (%{image}) no longer has a tag in the source engine, for example because the tag was pulled again. Tag that image in the source engine, then rescan."
+  zh-CN: "容器使用的镜像（%{image}）在源引擎中已没有标签（例如该标签已被重新拉取）。请先在源引擎中为该镜像打标签，再重新扫描。"
+engine.desktop.check_target_image:
+  en: "Check the target image"
+  zh-CN: "检查目标镜像"
+engine.desktop.target_image_conflict:
+  en: "The target image %{image} already exists with different content and will not be overwritten"
+  zh-CN: "目标镜像 %{image} 已存在且内容不同，不会覆盖"
+engine.desktop.copy_image_progress:
+  en: "%{name}: copying the original image %{image}"
+  zh-CN: "%{name}：复制原始镜像 %{image}"
+engine.desktop.export_source_image:
+  en: "Export the source image"
+  zh-CN: "导出源镜像"
+engine.desktop.load_image:
+  en: "Load the image into the target engine"
+  zh-CN: "加载镜像到目标引擎"
+engine.desktop.image_verify_failed:
+  en: "After loading, the target image %{image} does not match the image used by the source container"
+  zh-CN: "加载后目标镜像 %{image} 与源容器使用的镜像不一致"
+engine.desktop.cleanup_temp_image_archive:
+  en: "Clean up the temporary image archive"
+  zh-CN: "清理临时镜像归档"
 engine.desktop.recheck_source_state:
   en: "Recheck the source container state"
   zh-CN: "复核源容器状态"
@@ -419,6 +431,9 @@ engine.desktop.create_target_progress:
 engine.desktop.create_imported_container:
   en: "Create the imported container"
   zh-CN: "创建导入容器"
+engine.desktop.cleanup_imported_container:
+  en: "Clean up the imported container"
+  zh-CN: "清理导入的容器"
 engine.desktop.check_source_volume_usage:
   en: "Check source volume usage"
   zh-CN: "检查源卷使用状态"

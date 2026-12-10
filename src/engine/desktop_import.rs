@@ -6,6 +6,7 @@ mod mounts;
 #[path = "desktop_import/networks.rs"]
 mod networks;
 use bollard::models::{ContainerInspectResponse, NetworkConnectRequest};
+use bollard::query_parameters::ImportImageOptionsBuilder;
 use tokio::sync::watch;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,18 +164,10 @@ impl DockerEngine {
             )
             .await;
             let blocked_reason = match &inspected {
-                Ok(inspect) => {
-                    match validate_source(inspect).and_then(|()| mounts::bind_mounts(inspect)) {
-                        Ok(bind_mounts) => match mounts::check_bind_paths(&bind_mounts).await {
-                            Err(error) => Some(error.to_string()),
-                            Ok(()) => networks::inspect_networks(&source, inspect)
-                                .await
-                                .err()
-                                .map(|error| error.to_string()),
-                        },
-                        Err(error) => Some(error.to_string()),
-                    }
-                }
+                Ok(inspect) => scan_blocker(&source, inspect)
+                    .await
+                    .err()
+                    .map(|error| error.to_string()),
                 Err(error) => Some(error.to_string()),
             };
             let labels = inspected
@@ -456,6 +449,9 @@ impl DockerEngine {
             }
             let binds = mounts::bind_mounts(&inspect)?;
             mounts::check_bind_paths(&binds).await?;
+            // Reject a same-name target image with different content before copying anything.
+            let image = source_image_plan(source, &inspect).await?;
+            self.target_image_matches(&image).await?;
             for mount in inspect.mounts.as_deref().unwrap_or_default() {
                 if mount.typ.as_deref() == Some("volume") {
                     let name = mount.name.as_deref().unwrap_or_default();
@@ -505,8 +501,6 @@ impl DockerEngine {
         )
         .await?;
         validate_source(&inspect)?;
-        let image = imported_image_reference(&inspect)?;
-        *imported_image = Some(image.clone());
         let planned_bind_mounts = mounts::bind_mounts(&inspect)?;
         mounts::check_bind_paths(&planned_bind_mounts).await?;
         let network_plans = networks::inspect_networks(source, &inspect).await?;
@@ -549,7 +543,12 @@ impl DockerEngine {
                 })
             }
         }
-        let mut body = create_body(&inspect, &image)?;
+        // Container filesystems are not copied: the container is rebuilt from its
+        // original image, and persistent data travels through the named volumes below.
+        let image = source_image_plan(source, &inspect).await?;
+        self.copy_source_image(source, &image, name, scratch, imported_image, progress)
+            .await?;
+        let mut body = create_body(&inspect, &image.reference)?;
         let mut mounts = body
             .host_config
             .as_mut()
@@ -637,85 +636,6 @@ impl DockerEngine {
             ));
         }
         body.host_config.as_mut().unwrap().mounts = (!mounts.is_empty()).then_some(mounts);
-        progress.send_modify(|progress| {
-            progress.message = t!("engine.desktop.copy_rootfs_progress", name = name).into_owned();
-        });
-        let archive = scratch.join("rootfs.tar");
-        let mut file = tokio::fs::File::create(&archive).await.map_err(|error| {
-            EngineError::operation(t!("engine.desktop.create_temp_archive"), error)
-        })?;
-        let export = source.client.clone().with_timeout(DATA_TIMEOUT);
-        let stream = export.export_container(id);
-        pin_mut!(stream);
-        let copy = async {
-            while let Some(chunk) = stream.try_next().await.map_err(|error| {
-                EngineError::operation(t!("engine.desktop.export_container_fs"), error)
-            })? {
-                file.write_all(&chunk).await.map_err(|error| {
-                    EngineError::operation(t!("engine.desktop.write_temp_archive"), error)
-                })?;
-            }
-            file.flush().await.map_err(|error| {
-                EngineError::operation(t!("engine.desktop.write_temp_archive"), error)
-            })
-        };
-        timeout(DATA_TIMEOUT, copy)
-            .await
-            .map_err(|_| EngineError::Timeout {
-                action: t!("engine.desktop.export_container_fs").into_owned(),
-                seconds: DATA_TIMEOUT.as_secs(),
-            })??;
-        drop(file);
-        let original_image = with_timeout(
-            &t!("engine.desktop.read_source_image_platform"),
-            REQUEST_TIMEOUT,
-            source
-                .client
-                .inspect_image(inspect.image.as_deref().unwrap_or_default()),
-        )
-        .await?;
-        let platform = format!(
-            "{}/{}",
-            original_image.os.as_deref().unwrap_or("linux"),
-            original_image.architecture.as_deref().unwrap_or("amd64")
-        );
-        let options = CreateImageOptionsBuilder::default()
-            .from_src("-")
-            .repo(&image)
-            .platform(&platform)
-            .build();
-        let file = tokio::fs::File::open(&archive).await.map_err(|error| {
-            EngineError::operation(t!("engine.desktop.read_temp_archive"), error)
-        })?;
-        let client = self.client.clone().with_timeout(DATA_TIMEOUT);
-        let imported = client.create_image(
-            Some(options),
-            Some(body_try_stream(file_chunks(file))),
-            None,
-        );
-        pin_mut!(imported);
-        let load = async {
-            while let Some(response) = imported.try_next().await.map_err(|error| {
-                EngineError::operation(t!("engine.desktop.import_fs_image"), error)
-            })? {
-                if let Some(error) = response.error_detail {
-                    return Err(EngineError::operation(
-                        t!("engine.desktop.import_fs_image"),
-                        error.message.unwrap_or_default(),
-                    ));
-                }
-            }
-            Ok(())
-        };
-        timeout(DATA_TIMEOUT, load)
-            .await
-            .map_err(|_| EngineError::Timeout {
-                action: t!("engine.desktop.import_fs_image").into_owned(),
-                seconds: DATA_TIMEOUT.as_secs(),
-            })??;
-        tokio::fs::remove_file(&archive).await.map_err(|error| {
-            EngineError::operation(t!("engine.desktop.cleanup_temp_container_archive"), error)
-        })?;
         // Recheck after the long copy; a separately started source must not be reported as consistent.
         let current = with_timeout(
             &t!("engine.desktop.recheck_source_state"),
@@ -873,6 +793,218 @@ impl DockerEngine {
         }
         Ok(())
     }
+
+    /// Returns whether the target already has `image.reference` with the same
+    /// layers. A same-name image with different content is never overwritten.
+    async fn target_image_matches(&self, image: &SourceImage) -> Result<bool, EngineError> {
+        let action = t!("engine.desktop.check_target_image");
+        match timeout(REQUEST_TIMEOUT, self.client.inspect_image(&image.reference)).await {
+            Ok(Ok(target)) if image_layers(&target) == image.layers => Ok(true),
+            Ok(Ok(_)) => Err(EngineError::operation(
+                t!("engine.desktop.import_image"),
+                t!(
+                    "engine.desktop.target_image_conflict",
+                    image = image.reference
+                ),
+            )),
+            Ok(Err(BollardError::DockerResponseServerError {
+                status_code: 404, ..
+            })) => Ok(false),
+            Ok(Err(error)) => Err(EngineError::operation(action, error)),
+            Err(_) => Err(EngineError::Timeout {
+                action: action.into_owned(),
+                seconds: REQUEST_TIMEOUT.as_secs(),
+            }),
+        }
+    }
+
+    /// Copies the container's original image (all layers and its tag) with
+    /// `docker save`/`docker load` semantics. Skipped when the target already
+    /// holds the same image under the same tag.
+    async fn copy_source_image(
+        &self,
+        source: &Self,
+        image: &SourceImage,
+        name: &str,
+        scratch: &Path,
+        imported_image: &mut Option<String>,
+        progress: &watch::Sender<DesktopImportProgress>,
+    ) -> Result<(), EngineError> {
+        if self.target_image_matches(image).await? {
+            return Ok(());
+        }
+        *imported_image = Some(image.reference.clone());
+        progress.send_modify(|progress| {
+            progress.message = t!(
+                "engine.desktop.copy_image_progress",
+                name = name,
+                image = image.reference
+            )
+            .into_owned();
+        });
+        let archive = scratch.join("image.tar");
+        let mut file = tokio::fs::File::create(&archive).await.map_err(|error| {
+            EngineError::operation(t!("engine.desktop.create_temp_archive"), error)
+        })?;
+        let export = source.client.clone().with_timeout(DATA_TIMEOUT);
+        let stream = export.export_images(&[image.reference.as_str()]);
+        pin_mut!(stream);
+        let copy = async {
+            while let Some(chunk) = stream.try_next().await.map_err(|error| {
+                EngineError::operation(t!("engine.desktop.export_source_image"), error)
+            })? {
+                file.write_all(&chunk).await.map_err(|error| {
+                    EngineError::operation(t!("engine.desktop.write_temp_archive"), error)
+                })?;
+            }
+            file.flush().await.map_err(|error| {
+                EngineError::operation(t!("engine.desktop.write_temp_archive"), error)
+            })
+        };
+        timeout(DATA_TIMEOUT, copy)
+            .await
+            .map_err(|_| EngineError::Timeout {
+                action: t!("engine.desktop.export_source_image").into_owned(),
+                seconds: DATA_TIMEOUT.as_secs(),
+            })??;
+        drop(file);
+        let file = tokio::fs::File::open(&archive).await.map_err(|error| {
+            EngineError::operation(t!("engine.desktop.read_temp_archive"), error)
+        })?;
+        let client = self.client.clone().with_timeout(DATA_TIMEOUT);
+        let loaded = client.import_image(
+            ImportImageOptionsBuilder::default().quiet(true).build(),
+            body_try_stream(file_chunks(file)),
+            None,
+        );
+        pin_mut!(loaded);
+        let load = async {
+            while loaded
+                .try_next()
+                .await
+                .map_err(|error| EngineError::operation(t!("engine.desktop.load_image"), error))?
+                .is_some()
+            {}
+            Ok::<_, EngineError>(())
+        };
+        timeout(DATA_TIMEOUT, load)
+            .await
+            .map_err(|_| EngineError::Timeout {
+                action: t!("engine.desktop.load_image").into_owned(),
+                seconds: DATA_TIMEOUT.as_secs(),
+            })??;
+        tokio::fs::remove_file(&archive).await.map_err(|error| {
+            EngineError::operation(t!("engine.desktop.cleanup_temp_image_archive"), error)
+        })?;
+        // The source tag could have moved after planning; never create from a different image.
+        match self.target_image_matches(image).await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(EngineError::operation(
+                t!("engine.desktop.load_image"),
+                t!(
+                    "engine.desktop.image_verify_failed",
+                    image = image.reference
+                ),
+            )),
+        }
+    }
+}
+
+/// The image a source container was created from, addressed by a tag that
+/// still points at exactly that image in the source engine.
+struct SourceImage {
+    reference: String,
+    /// Uncompressed layer digests; identical across classic and containerd image stores.
+    layers: Vec<String>,
+}
+
+fn image_layers(image: &ImageInspect) -> Vec<String> {
+    image
+        .root_fs
+        .as_ref()
+        .and_then(|root_fs| root_fs.layers.clone())
+        .unwrap_or_default()
+}
+
+/// Everything that makes a scanned container unimportable, without touching the target.
+async fn scan_blocker(
+    source: &DockerEngine,
+    inspect: &ContainerInspectResponse,
+) -> Result<(), EngineError> {
+    validate_source(inspect)?;
+    let bind_mounts = mounts::bind_mounts(inspect)?;
+    mounts::check_bind_paths(&bind_mounts).await?;
+    networks::inspect_networks(source, inspect).await?;
+    source_image_plan(source, inspect).await?;
+    Ok(())
+}
+
+async fn source_image_plan(
+    source: &DockerEngine,
+    inspect: &ContainerInspectResponse,
+) -> Result<SourceImage, EngineError> {
+    let configured = inspect
+        .config
+        .as_ref()
+        .and_then(|config| config.image.as_deref())
+        .unwrap_or_default();
+    // Inspect by the container's image ID, not its name: the name may since
+    // have been re-pulled or re-tagged to a different image.
+    let id = inspect.image.as_deref().unwrap_or_default();
+    let image = with_timeout(
+        &t!("engine.desktop.read_source_image"),
+        REQUEST_TIMEOUT,
+        source.client.inspect_image(id),
+    )
+    .await?;
+    let reference =
+        pick_image_reference(configured, image.repo_tags.as_deref().unwrap_or_default())
+            .ok_or_else(|| {
+                EngineError::operation(
+                    t!("engine.desktop.import_image"),
+                    t!("engine.desktop.image_untagged", image = configured),
+                )
+            })?;
+    Ok(SourceImage {
+        reference,
+        layers: image_layers(&image),
+    })
+}
+
+/// Picks a `repo:tag` that currently names the container's image: the
+/// configured reference when it still matches, otherwise the first other tag.
+fn pick_image_reference(configured: &str, repo_tags: &[String]) -> Option<String> {
+    let wanted = familiar_reference(configured);
+    let mut tags: Vec<&String> = repo_tags
+        .iter()
+        .filter(|tag| familiar_reference(tag).is_some())
+        .collect();
+    tags.sort();
+    tags.iter()
+        .find(|tag| wanted.is_some() && familiar_reference(tag) == wanted)
+        .or_else(|| tags.first())
+        .map(|tag| (*tag).clone())
+}
+
+/// Normalizes `docker.io/library/nginx` and `nginx` to `nginx:latest` for
+/// comparison. Digests, raw IDs and `<none>` tags have no usable form.
+fn familiar_reference(reference: &str) -> Option<String> {
+    if reference.contains("<none>") {
+        return None;
+    }
+    let image = crate::container::ImageTagReference::parse(reference);
+    let tag = image.default_tag()?;
+    let mut repository = image.repository.as_str();
+    for prefix in ["docker.io/", "index.docker.io/"] {
+        repository = repository.strip_prefix(prefix).unwrap_or(repository);
+    }
+    if let Some(official) = repository
+        .strip_prefix("library/")
+        .filter(|name| !name.contains('/'))
+    {
+        repository = official;
+    }
+    (!repository.is_empty()).then(|| format!("{repository}:{tag}"))
 }
 
 #[cfg(any(windows, test))]
@@ -885,25 +1017,6 @@ fn verify_rancher_identity(pipe_id: Option<&str>, wsl_id: &str) -> Result<(), En
         ));
     }
     Ok(())
-}
-
-fn imported_image_reference(inspect: &ContainerInspectResponse) -> Result<String, EngineError> {
-    let reference = inspect
-        .config
-        .as_ref()
-        .and_then(|config| config.image.as_deref())
-        .unwrap_or_default();
-    let image = crate::container::ImageTagReference::parse(reference);
-    let tag = image
-        .default_tag()
-        .filter(|_| !image.repository.is_empty())
-        .ok_or_else(|| {
-            EngineError::operation(
-                t!("engine.desktop.import_fs_image"),
-                t!("engine.desktop.image_tag_unavailable", image = reference),
-            )
-        })?;
-    Ok(format!("{}:{tag}", image.repository))
 }
 
 fn validate_source(inspect: &ContainerInspectResponse) -> Result<(), EngineError> {
@@ -1101,55 +1214,130 @@ mod tests {
         )
     }
 
-    #[test]
-    fn imported_images_preserve_the_source_repository_and_tag() {
-        for (reference, expected) in [
-            ("nginx:1.27", "nginx:1.27"),
-            ("nginx", "nginx:latest"),
-            ("registry:5000/team/app:v1", "registry:5000/team/app:v1"),
-            ("registry:5000/team/app", "registry:5000/team/app:latest"),
-        ] {
-            let inspect = serde_json::from_value(json!({"Config":{"Image":reference}})).unwrap();
-            assert_eq!(imported_image_reference(&inspect).unwrap(), expected);
-        }
+    fn source_image_json() -> String {
+        json!({"Id":"sha256:old","RepoTags":["old:latest"],"RootFS":{"Type":"layers","Layers":["sha256:layer"]}}).to_string()
+    }
+
+    fn not_found() -> String {
+        json!({"message":"not found"}).to_string()
     }
 
     #[test]
-    fn imported_images_do_not_invent_tags_for_digests_or_image_ids() {
-        for reference in [
-            String::new(),
-            format!("sha256:{}", "a".repeat(64)),
-            format!("nginx@sha256:{}", "a".repeat(64)),
+    fn picks_the_configured_tag_when_it_still_names_the_image() {
+        let tags = |values: &[&str]| values.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
+        for (configured, repo_tags, expected) in [
+            ("nginx", tags(&["nginx:latest"]), Some("nginx:latest")),
+            (
+                "docker.io/library/nginx:1.27",
+                tags(&["nginx:1.27"]),
+                Some("nginx:1.27"),
+            ),
+            (
+                "registry:5000/team/app",
+                tags(&["registry:5000/team/app:latest"]),
+                Some("registry:5000/team/app:latest"),
+            ),
+            (
+                "app:v1",
+                tags(&["zeta:1", "app:v1", "alpha:2"]),
+                Some("app:v1"),
+            ),
+            // The configured tag moved to a newer image; another tag still names this one.
+            ("app:latest", tags(&["app:v1", "app:old"]), Some("app:old")),
+            (
+                &format!("nginx@sha256:{}", "a".repeat(64)),
+                tags(&["nginx:1.27"]),
+                Some("nginx:1.27"),
+            ),
+            ("app", tags(&["<none>:<none>"]), None),
+            ("app", Vec::new(), None),
         ] {
-            let inspect = serde_json::from_value(json!({"Config":{"Image":reference}})).unwrap();
-            assert!(imported_image_reference(&inspect).is_err());
+            assert_eq!(
+                pick_image_reference(configured, &repo_tags).as_deref(),
+                expected,
+                "{configured} {repo_tags:?}"
+            );
         }
     }
 
     #[tokio::test]
-    async fn copies_rootfs_and_creates_stopped_container_without_mutating_source() {
+    async fn copies_original_image_and_recreates_stopped_container_without_mutating_source() {
         let config = json!({"Name":"/example","Image":"sha256:old","State":{"Running":false},"Config":{"Image":"old","Cmd":["sleep","30"],"Env":["SECRET=example"]},"HostConfig":{"NetworkMode":"bridge"}}).to_string();
         let (source, source_task) = mock_engine(vec![
             ("/containers/source/json", 200, config.clone()),
-            ("/containers/source/export", 200, "rootfs-stream".into()),
-            (
-                "/images/sha256:old/json",
-                200,
-                json!({"Os":"linux","Architecture":"amd64"}).to_string(),
-            ),
+            ("/images/sha256:old/json", 200, source_image_json()),
+            ("/images/get?", 200, "image-stream".into()),
             ("/containers/source/json", 200, config),
         ])
         .await;
         let (target, target_task) = mock_engine(vec![
+            ("/containers/example/json", 404, not_found()),
+            ("/images/old:latest/json", 404, not_found()),
             (
-                "/containers/example/json",
-                404,
-                json!({"message":"not found"}).to_string(),
-            ),
-            (
-                "/images/create?",
+                "/images/load?",
                 200,
-                "{\"status\":\"sha256:new\"}\n".into(),
+                "{\"stream\":\"Loaded image: old:latest\\n\"}\n".into(),
+            ),
+            ("/images/old:latest/json", 200, source_image_json()),
+            (
+                "/containers/create?name=example",
+                201,
+                json!({"Id":"new-container","Warnings":[]}).to_string(),
+            ),
+        ])
+        .await;
+        let scratch = tempfile::tempdir().unwrap();
+        let (progress, _) = watch::channel(DesktopImportProgress::default());
+        let mut imported_image = None;
+        let result = timeout(
+            Duration::from_secs(5),
+            target.import_desktop_container(
+                &source,
+                "source",
+                &mut imported_image,
+                "test",
+                scratch.path(),
+                &mut HashMap::new(),
+                &mut Vec::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &progress,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.contains("example"));
+        assert_eq!(imported_image.as_deref(), Some("old:latest"));
+        let requests = target_task.await.unwrap();
+        assert!(requests[2].starts_with("POST "));
+        assert!(requests[2].contains("image-stream"));
+        assert!(requests[4].contains("SECRET=example"));
+        assert!(requests[4].contains("\"Image\":\"old:latest\""));
+        let requests = source_task.await.unwrap();
+        assert!(requests[2].contains("names=old%3Alatest"));
+        assert!(requests.iter().all(|request| request.starts_with("GET ")));
+        assert!(!requests.iter().any(|request| request.contains("/export")));
+        assert!(!scratch.path().join("image.tar").exists());
+    }
+
+    #[tokio::test]
+    async fn reuses_an_identical_target_image_without_copying() {
+        let config = json!({"Name":"/example","Image":"sha256:old","State":{"Running":false},"Config":{"Image":"old"}}).to_string();
+        let (source, source_task) = mock_engine(vec![
+            ("/containers/source/json", 200, config.clone()),
+            ("/images/sha256:old/json", 200, source_image_json()),
+            ("/containers/source/json", 200, config),
+        ])
+        .await;
+        let (target, target_task) = mock_engine(vec![
+            ("/containers/example/json", 404, not_found()),
+            // Different ID (e.g. containerd vs classic store) but the same layers.
+            (
+                "/images/old:latest/json",
+                200,
+                json!({"Id":"sha256:other-store-id","RootFS":{"Type":"layers","Layers":["sha256:layer"]}}).to_string(),
             ),
             (
                 "/containers/create?name=example",
@@ -1160,7 +1348,52 @@ mod tests {
         .await;
         let scratch = tempfile::tempdir().unwrap();
         let (progress, _) = watch::channel(DesktopImportProgress::default());
-        let result = timeout(
+        let mut imported_image = None;
+        timeout(
+            Duration::from_secs(5),
+            target.import_desktop_container(
+                &source,
+                "source",
+                &mut imported_image,
+                "test",
+                scratch.path(),
+                &mut HashMap::new(),
+                &mut Vec::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &progress,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(imported_image.is_none());
+        assert_eq!(source_task.await.unwrap().len(), 3);
+        assert_eq!(target_task.await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn refuses_to_overwrite_a_different_target_image_with_the_same_tag() {
+        let config = json!({"Name":"/example","Image":"sha256:old","State":{"Running":false},"Config":{"Image":"old"}}).to_string();
+        let (source, source_task) = mock_engine(vec![
+            ("/containers/source/json", 200, config),
+            ("/images/sha256:old/json", 200, source_image_json()),
+        ])
+        .await;
+        let (target, target_task) = mock_engine(vec![
+            ("/containers/example/json", 404, not_found()),
+            (
+                "/images/old:latest/json",
+                200,
+                json!({"Id":"sha256:new","RootFS":{"Type":"layers","Layers":["sha256:changed"]}})
+                    .to_string(),
+            ),
+        ])
+        .await;
+        let scratch = tempfile::tempdir().unwrap();
+        let (progress, _) = watch::channel(DesktopImportProgress::default());
+        let error = timeout(
             Duration::from_secs(5),
             target.import_desktop_container(
                 &source,
@@ -1178,19 +1411,10 @@ mod tests {
         )
         .await
         .unwrap()
-        .unwrap();
-        assert!(result.contains("example"));
-        let requests = target_task.await.unwrap();
-        assert!(requests[1].contains("rootfs-stream"));
-        assert!(requests[2].contains("SECRET=example"));
-        assert!(requests[1].contains("repo=old%3Alatest"));
-        assert!(requests[2].contains("old:latest"));
-        assert!(source_task
-            .await
-            .unwrap()
-            .iter()
-            .all(|request| request.starts_with("GET ")));
-        assert!(!scratch.path().join("rootfs.tar").exists());
+        .unwrap_err();
+        assert!(error.to_string().contains("old:latest"), "{error}");
+        assert_eq!(source_task.await.unwrap().len(), 2);
+        assert_eq!(target_task.await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1199,6 +1423,8 @@ mod tests {
         let source_volume = json!({"Name":"data","Driver":"local","Mountpoint":"/volumes/data","Labels":{},"Options":{},"Scope":"local"}).to_string();
         let (source, source_task) = mock_engine(vec![
             ("/containers/source/json", 200, config.clone()),
+            ("/images/sha256:old/json", 200, source_image_json()),
+            ("/images/get?", 200, "image-stream".into()),
             ("/containers/json?", 200, "[]".into()),
             ("/volumes/data", 200, source_volume.clone()),
             ("/images/busybox:1.37/json", 200, "{}".into()),
@@ -1213,27 +1439,16 @@ mod tests {
                 "volume-stream".into(),
             ),
             ("/containers/source-helper?", 204, String::new()),
-            ("/containers/source/export", 200, "rootfs-stream".into()),
-            (
-                "/images/sha256:old/json",
-                200,
-                json!({"Os":"linux","Architecture":"amd64"}).to_string(),
-            ),
             ("/containers/source/json", 200, config),
             ("/containers/json?", 200, "[]".into()),
         ])
         .await;
         let (target, target_task) = mock_engine(vec![
-            (
-                "/containers/with-volume/json",
-                404,
-                json!({"message":"not found"}).to_string(),
-            ),
-            (
-                "/volumes/data",
-                404,
-                json!({"message":"not found"}).to_string(),
-            ),
+            ("/containers/with-volume/json", 404, not_found()),
+            ("/images/old:latest/json", 404, not_found()),
+            ("/images/load?", 200, "{\"stream\":\"Loaded\"}\n".into()),
+            ("/images/old:latest/json", 200, source_image_json()),
+            ("/volumes/data", 404, not_found()),
             (
                 "/volumes/create",
                 201,
@@ -1252,11 +1467,6 @@ mod tests {
             ),
             ("/containers/target-helper/archive?", 200, String::new()),
             ("/containers/target-helper?", 204, String::new()),
-            (
-                "/images/create?",
-                200,
-                "{\"status\":\"sha256:new\"}\n".into(),
-            ),
             (
                 "/containers/create?name=with-volume",
                 201,
@@ -1293,14 +1503,15 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(volumes["data"], "data");
         let requests = target_task.await.unwrap();
-        assert!(requests[6].starts_with("PUT "));
-        assert!(requests[6].contains("volume-stream"));
-        let body = requests[9].split("\r\n\r\n").nth(1).unwrap();
+        assert!(requests[9].starts_with("PUT "));
+        assert!(requests[9].contains("volume-stream"));
+        let body = requests[11].split("\r\n\r\n").nth(1).unwrap();
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["Image"], "old:latest");
         assert_eq!(body["HostConfig"]["Mounts"][0]["Source"], "data");
         assert_eq!(body["HostConfig"]["Mounts"][0]["ReadOnly"], true);
         let requests = source_task.await.unwrap();
-        assert!(requests[4].contains("\"ReadOnly\":true"));
+        assert!(requests[6].contains("\"ReadOnly\":true"));
         assert!(!requests.iter().any(|request| request.contains("/start")));
     }
 
