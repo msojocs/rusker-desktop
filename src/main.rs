@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use app::{apply_theme, RuskerApp};
 use gpui_kit::{
     assets, component::TitleBar, open_window, px, size, AppContext as _, AssetSource, Bounds,
-    SharedString, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    SharedString, TaskExt as _, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
 };
 use rusker_desktop::settings::{AppSettings, SettingsStore};
 
@@ -130,6 +130,6 @@ fn main() {
                     app
                 })
             })
-            .expect("failed to open the Rusker Desktop main window");
+            .detach_and_log_err(cx);
         });
 }
