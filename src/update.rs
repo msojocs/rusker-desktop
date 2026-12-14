@@ -19,7 +19,6 @@ use directories::ProjectDirs;
 use futures_util::StreamExt;
 use reqwest::{header, redirect::Policy, Client, Response, StatusCode};
 use semver::Version;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::{
@@ -31,12 +30,11 @@ use url::Url;
 
 pub const CURRENT_VERSION: &str = env!("RUSKER_APP_VERSION");
 
-const API_ROOT: &str = "https://api.github.com/repos/msojocs/rusker-desktop";
+const GITHUB_WEB_ROOT: &str = "https://github.com/msojocs/rusker-desktop";
 const DOWNLOAD_PREFIX: &str = "/msojocs/rusker-desktop/releases/download/";
 const INSTALLER_PREFIX: &str = "rusker-desktop-";
 const INSTALLER_SUFFIX: &str = "-windows-x64-setup.exe";
 const CHECKSUM_NAME: &str = "SHA256SUMS.txt";
-const METADATA_LIMIT: usize = 2 * 1024 * 1024;
 const CHECKSUM_LIMIT: usize = 1024 * 1024;
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -49,16 +47,86 @@ const CHUNK_RETRY_DELAY: Duration = Duration::from_millis(300);
 const VERIFY_BUFFER_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MirrorSpec {
+    prefix: &'static str,
+    host: &'static str,
+}
+
+const FALLBACK_MIRRORS: &[MirrorSpec] = &[
+    MirrorSpec {
+        prefix: "https://gh-proxy.org/",
+        host: "gh-proxy.org",
+    },
+    MirrorSpec {
+        prefix: "https://ghfast.top/",
+        host: "ghfast.top",
+    },
+    MirrorSpec {
+        prefix: "https://ghproxy.net/",
+        host: "ghproxy.net",
+    },
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpdateSource {
+    GitHub,
+    Mirror(MirrorSpec),
+}
+
+impl UpdateSource {
+    fn all() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::GitHub).chain(FALLBACK_MIRRORS.iter().copied().map(Self::Mirror))
+    }
+
+    fn is_direct(self) -> bool {
+        matches!(self, Self::GitHub)
+    }
+
+    fn rewrite_url(self, github_url: &str) -> String {
+        match self {
+            Self::GitHub => github_url.to_owned(),
+            Self::Mirror(mirror) => format!("{}{github_url}", mirror.prefix),
+        }
+    }
+
+    fn allows_redirect(self, url: &Url) -> bool {
+        match self {
+            Self::GitHub => allowed_redirect(url),
+            Self::Mirror(mirror) => allowed_mirror_redirect(url, mirror.host),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RedirectScope {
+    Source(UpdateSource),
+    #[cfg(test)]
+    AllowAll,
+}
+
+impl RedirectScope {
+    fn allows(self, url: &Url) -> bool {
+        match self {
+            Self::Source(source) => source.allows_redirect(url),
+            #[cfg(test)]
+            Self::AllowAll => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateChannel {
     Stable,
     Preview,
 }
 
 impl UpdateChannel {
-    fn endpoint(self) -> &'static str {
+    fn checksum_url(self) -> String {
         match self {
-            Self::Stable => "/releases/latest",
-            Self::Preview => "/releases/tags/preview",
+            Self::Stable => format!("{GITHUB_WEB_ROOT}/releases/latest/download/{CHECKSUM_NAME}"),
+            Self::Preview => {
+                format!("{GITHUB_WEB_ROOT}/releases/download/preview/{CHECKSUM_NAME}")
+            }
         }
     }
 }
@@ -71,9 +139,9 @@ pub struct ReleaseUpdate {
     pub release_notes: String,
     pub asset_name: String,
     pub size: u64,
-    // Keep the checked assets private so callers cannot supply arbitrary URLs.
+    // Keep the checked asset and digest private so callers cannot supply arbitrary URLs.
     asset: ReleaseAsset,
-    checksum: ReleaseAsset,
+    expected_hash: [u8; 32],
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -96,7 +164,7 @@ pub enum UpdateError {
     InvalidVersion(String),
     #[error("Invalid GitHub release: {0}")]
     InvalidRelease(String),
-    #[error("GitHub API rate limit exceeded; try again later")]
+    #[error("GitHub rate limit exceeded; try again later")]
     RateLimited { retry_after_seconds: Option<u64> },
     #[error("Release asset was not found (HTTP 404)")]
     NotFound,
@@ -106,16 +174,12 @@ pub enum UpdateError {
     Network(#[source] reqwest::Error),
     #[error("Release response exceeds the allowed size")]
     ResponseTooLarge,
-    #[error("Invalid release metadata: {0}")]
-    Metadata(#[from] serde_json::Error),
     #[error("Unsafe release download URL")]
     UnsafeDownloadUrl,
     #[error("No Windows x64 installer was found for this release")]
     MissingInstaller,
     #[error("Release contains ambiguous Windows x64 installers")]
     AmbiguousInstaller,
-    #[error("Release is missing SHA256SUMS.txt")]
-    MissingChecksum,
     #[error("Invalid SHA256SUMS.txt: {0}")]
     InvalidChecksum(String),
     #[error("Downloaded installer size does not match release metadata (expected {expected}, received {actual})")]
@@ -134,60 +198,83 @@ fn network(error: reqwest::Error) -> UpdateError {
 }
 
 #[derive(Clone, Debug)]
-pub struct UpdateService {
+struct SourceEndpoint {
+    source: UpdateSource,
     client: Client,
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateService {
+    sources: Vec<SourceEndpoint>,
+}
+
+fn build_source_client(source: UpdateSource) -> Result<Client, UpdateError> {
+    Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(DOWNLOAD_TIMEOUT)
+        .user_agent(concat!("rusker-desktop/", env!("CARGO_PKG_VERSION")))
+        .redirect(Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if source.allows_redirect(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("unsafe redirect")
+            }
+        }))
+        .build()
+        .map_err(network)
 }
 
 impl UpdateService {
     pub fn new() -> Result<Self, UpdateError> {
-        let client = Client::builder()
-            .https_only(true)
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
-            .timeout(DOWNLOAD_TIMEOUT)
-            .user_agent(concat!("rusker-desktop/", env!("CARGO_PKG_VERSION")))
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    attempt.error("too many GitHub redirects")
-                } else if allowed_redirect(attempt.url()) {
-                    attempt.follow()
-                } else {
-                    attempt.error("unsafe GitHub redirect")
-                }
-            }))
-            .build()
-            .map_err(network)?;
-        Ok(Self { client })
+        let mut sources = Vec::new();
+        for source in UpdateSource::all() {
+            sources.push(SourceEndpoint {
+                source,
+                client: build_source_client(source)?,
+            });
+        }
+        Ok(Self { sources })
     }
 
     /// `None` means the channel has no published release or no newer version.
     /// Unsupported platforms fail explicitly before making a network request.
+    ///
+    /// Reads `SHA256SUMS.txt` directly from GitHub Releases web downloads
+    /// (avoiding the unauthenticated `api.github.com` rate limit), trying
+    /// direct GitHub first and falling back to built-in mirrors on failure.
     pub async fn check(
         &self,
         channel: UpdateChannel,
     ) -> Result<Option<ReleaseUpdate>, UpdateError> {
         ensure_supported_platform()?;
         let current = parse_version(CURRENT_VERSION)?;
-        let response = self
-            .client
-            .get(format!("{API_ROOT}{}", channel.endpoint()))
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-            .map_err(network)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let bytes = read_limited(check_status(response)?, METADATA_LIMIT).await?;
-        let release: GithubRelease = serde_json::from_slice(&bytes)?;
-        select_update(release, channel, &current)
+        let checksum_url = channel.checksum_url();
+        let candidates: Vec<_> = self
+            .sources
+            .iter()
+            .map(|endpoint| {
+                let source = endpoint.source;
+                (
+                    &endpoint.client,
+                    source.rewrite_url(&checksum_url),
+                    source.is_direct(),
+                    move |github_url: &str| source.rewrite_url(github_url),
+                )
+            })
+            .collect();
+        check_with_fallback(&candidates, channel, &current).await
     }
 
     /// Streams a verified installer into a private application-cache directory.
     /// Failure or cancellation drops the TempDir and removes partial files.
     /// Dropping the progress receiver does not cancel the download.
+    ///
+    /// Tries direct GitHub first and falls back to built-in mirrors on
+    /// network, HTTP, or integrity failures.
     pub async fn download(
         &self,
         update: ReleaseUpdate,
@@ -195,7 +282,6 @@ impl UpdateService {
     ) -> Result<DownloadedUpdate, UpdateError> {
         ensure_supported_platform()?;
         validate_asset_url(&update.asset)?;
-        validate_asset_url(&update.checksum)?;
         let version = parse_version(&update.version)?;
         if update.asset_name != update.asset.name
             || update.size != update.asset.size
@@ -206,27 +292,6 @@ impl UpdateService {
                 "installer metadata changed".into(),
             ));
         }
-        progress.send_replace(DownloadProgress {
-            downloaded_bytes: 0,
-            total_bytes: update.size,
-        });
-
-        let response = self
-            .client
-            .get(&update.checksum.browser_download_url)
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .await
-            .map_err(network)?;
-        let checksum_bytes = read_limited(check_status(response)?, CHECKSUM_LIMIT).await?;
-        if checksum_bytes.len() as u64 != update.checksum.size {
-            return Err(UpdateError::InvalidChecksum(
-                "manifest size does not match release metadata".into(),
-            ));
-        }
-        let checksum_text = std::str::from_utf8(&checksum_bytes)
-            .map_err(|_| UpdateError::InvalidChecksum("manifest is not UTF-8".into()))?;
-        let expected_hash = parse_checksum(checksum_text, &update.asset.name)?;
 
         let directories = ProjectDirs::from("dev", "Rusker", "Rusker Desktop")
             .ok_or(UpdateError::CacheUnavailable)?;
@@ -238,15 +303,26 @@ impl UpdateService {
         let partial_path = directory.path().join("installer.partial");
         let path = directory.path().join(&update.asset.name);
         let progress = Arc::new(progress);
-        download_asset_to_file(
-            &self.client,
-            &update.asset.browser_download_url,
+        let candidates: Vec<_> = self
+            .sources
+            .iter()
+            .map(|endpoint| {
+                (
+                    &endpoint.client,
+                    endpoint
+                        .source
+                        .rewrite_url(&update.asset.browser_download_url),
+                    RedirectScope::Source(endpoint.source),
+                )
+            })
+            .collect();
+        download_with_fallback(
+            &candidates,
             update.size,
-            expected_hash,
+            update.expected_hash,
             &partial_path,
             &progress,
             MultipartConfig::PRODUCTION,
-            allowed_redirect,
         )
         .await?;
         tokio::fs::rename(partial_path, &path).await?;
@@ -255,6 +331,215 @@ impl UpdateService {
             _directory: directory,
         })
     }
+}
+
+async fn check_with_fallback<F>(
+    candidates: &[(&Client, String, bool, F)],
+    channel: UpdateChannel,
+    current: &Version,
+) -> Result<Option<ReleaseUpdate>, UpdateError>
+where
+    F: Fn(&str) -> String,
+{
+    let mut last_error = None;
+    for (client, checksum_url, is_direct, rewrite_installer_url) in candidates {
+        match check_from_source(
+            client,
+            checksum_url,
+            channel,
+            current,
+            *is_direct,
+            rewrite_installer_url,
+        )
+        .await
+        {
+            Ok(update) => return Ok(update),
+            Err(error) if should_fallback_on_check_error(&error, *is_direct) => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.expect("at least one update source is configured"))
+}
+
+async fn download_with_fallback(
+    candidates: &[(&Client, String, RedirectScope)],
+    expected_size: u64,
+    expected_hash: [u8; 32],
+    partial_path: &Path,
+    progress: &Arc<watch::Sender<DownloadProgress>>,
+    config: MultipartConfig,
+) -> Result<(), UpdateError> {
+    let mut last_error = None;
+    for (client, url, redirect_scope) in candidates {
+        progress.send_replace(DownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: expected_size,
+        });
+        match download_asset_to_file(
+            client,
+            url,
+            expected_size,
+            expected_hash,
+            partial_path,
+            progress,
+            config,
+            *redirect_scope,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if should_fallback_on_download_error(&error) => {
+                let _ = tokio::fs::remove_file(partial_path).await;
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.expect("at least one update source is configured"))
+}
+
+fn should_fallback_on_check_error(error: &UpdateError, is_direct: bool) -> bool {
+    if is_direct {
+        matches!(
+            error,
+            UpdateError::Network(_)
+                | UpdateError::RateLimited { .. }
+                | UpdateError::HttpStatus(_)
+                | UpdateError::ResponseTooLarge
+        )
+    } else {
+        !matches!(
+            error,
+            UpdateError::UnsupportedPlatform | UpdateError::InvalidVersion(_)
+        )
+    }
+}
+
+fn should_fallback_on_download_error(error: &UpdateError) -> bool {
+    !matches!(
+        error,
+        UpdateError::UnsupportedPlatform
+            | UpdateError::InvalidVersion(_)
+            | UpdateError::UnsafeDownloadUrl
+            | UpdateError::CacheUnavailable
+            | UpdateError::Io(_)
+    )
+}
+
+async fn check_from_source(
+    client: &Client,
+    checksum_url: &str,
+    channel: UpdateChannel,
+    current: &Version,
+    is_direct: bool,
+    rewrite_installer_url: impl Fn(&str) -> String,
+) -> Result<Option<ReleaseUpdate>, UpdateError> {
+    let response = client
+        .get(checksum_url)
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .map_err(network)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return if is_direct {
+            Ok(None)
+        } else {
+            Err(UpdateError::NotFound)
+        };
+    }
+    let bytes = read_limited(check_status(response)?, CHECKSUM_LIMIT).await?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| UpdateError::InvalidChecksum("manifest is not UTF-8".into()))?;
+    let Some(parsed) = parse_checksum_manifest(text, channel, current)? else {
+        return Ok(None);
+    };
+    let probe_url = rewrite_installer_url(&parsed.installer_url);
+    let size = probe_asset_size(client, &probe_url).await?;
+    Ok(Some(ReleaseUpdate {
+        channel,
+        version: parsed.version.to_string(),
+        release_url: parsed.release_url,
+        release_notes: String::new(),
+        asset_name: parsed.asset_name.clone(),
+        size,
+        asset: ReleaseAsset {
+            name: parsed.asset_name,
+            size,
+            browser_download_url: parsed.installer_url,
+        },
+        expected_hash: parsed.expected_hash,
+    }))
+}
+
+async fn probe_asset_size(client: &Client, url: &str) -> Result<u64, UpdateError> {
+    let head = client
+        .head(url)
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .map_err(network)?;
+    match head.status() {
+        StatusCode::OK => {
+            if let Some(size) = parse_content_length(&head) {
+                if size > 0 {
+                    return Ok(size);
+                }
+                return Err(UpdateError::InvalidRelease("installer is empty".into()));
+            }
+        }
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {}
+        _ => {
+            check_status(head)?;
+            unreachable!("check_status only returns Ok for HTTP 200")
+        }
+    }
+
+    let range_resp = client
+        .get(url)
+        .header(header::RANGE, "bytes=0-0")
+        .timeout(METADATA_TIMEOUT)
+        .send()
+        .await
+        .map_err(network)?;
+    match range_resp.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            let (_, _, total) = range_resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or_else(|| {
+                    UpdateError::InvalidRelease("missing or invalid Content-Range header".into())
+                })?;
+            if total == 0 {
+                return Err(UpdateError::InvalidRelease("installer is empty".into()));
+            }
+            Ok(total)
+        }
+        StatusCode::OK => {
+            let size = parse_content_length(&range_resp).ok_or_else(|| {
+                UpdateError::InvalidRelease("missing installer Content-Length header".into())
+            })?;
+            if size == 0 {
+                return Err(UpdateError::InvalidRelease("installer is empty".into()));
+            }
+            Ok(size)
+        }
+        _ => {
+            check_status(range_resp)?;
+            unreachable!("check_status only returns Ok for HTTP 200")
+        }
+    }
+}
+
+fn parse_content_length(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,7 +680,7 @@ async fn download_asset_to_file(
     partial_path: &Path,
     progress: &Arc<watch::Sender<DownloadProgress>>,
     config: MultipartConfig,
-    allow_url: fn(&Url) -> bool,
+    redirect_scope: RedirectScope,
 ) -> Result<(), UpdateError> {
     let chunks = plan_chunks(expected_size, config);
     if chunks.len() <= 1 {
@@ -448,7 +733,7 @@ async fn download_asset_to_file(
                 partial_path,
                 progress,
                 config,
-                allow_url,
+                redirect_scope,
             )
             .await
         }
@@ -523,7 +808,7 @@ struct MultipartShared {
     partial_path: PathBuf,
     progress: Arc<watch::Sender<DownloadProgress>>,
     config: MultipartConfig,
-    allow_url: fn(&Url) -> bool,
+    redirect_scope: RedirectScope,
 }
 
 enum ChunkAttemptError {
@@ -543,14 +828,14 @@ async fn download_multipart(
     partial_path: &Path,
     progress: &Arc<watch::Sender<DownloadProgress>>,
     config: MultipartConfig,
-    allow_url: fn(&Url) -> bool,
+    redirect_scope: RedirectScope,
 ) -> Result<(), UpdateError> {
     let expected_etag = first_response
         .headers()
         .get(header::ETAG)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let resolved_url = if allow_url(first_response.url()) {
+    let resolved_url = if redirect_scope.allows(first_response.url()) {
         first_response.url().as_str().to_owned()
     } else {
         origin_url.to_owned()
@@ -574,7 +859,7 @@ async fn download_multipart(
         partial_path: partial_path.to_path_buf(),
         progress: progress.clone(),
         config,
-        allow_url,
+        redirect_scope,
     });
 
     let mut workers: JoinSet<Result<(), UpdateError>> = JoinSet::new();
@@ -737,7 +1022,7 @@ async fn fetch_and_stream_chunk(
         return Err(ChunkAttemptError::Fatal(error));
     }
 
-    if force_origin && (shared.allow_url)(response.url()) {
+    if force_origin && shared.redirect_scope.allows(response.url()) {
         let mut active = shared.active_url.write().await;
         *active = response.url().as_str().to_owned();
     }
@@ -876,20 +1161,20 @@ fn ensure_supported_platform() -> Result<(), UpdateError> {
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    body: Option<String>,
-    assets: Vec<ReleaseAsset>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug)]
 struct ReleaseAsset {
     name: String,
     size: u64,
     browser_download_url: String,
+}
+
+#[derive(Debug)]
+struct ParsedRelease {
+    version: Version,
+    asset_name: String,
+    installer_url: String,
+    release_url: String,
+    expected_hash: [u8; 32],
 }
 
 fn parse_version(value: &str) -> Result<Version, UpdateError> {
@@ -909,120 +1194,96 @@ fn installer_version(name: &str) -> Option<Version> {
     (installer_name(&version) == name).then_some(version)
 }
 
-fn select_update(
-    release: GithubRelease,
+fn parse_checksum_line(line: &str) -> Result<([u8; 32], &str), UpdateError> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 67
+        || !bytes[..64].iter().all(u8::is_ascii_hexdigit)
+        || bytes[64] != b' '
+        || !matches!(bytes[65], b' ' | b'*')
+    {
+        return Err(UpdateError::InvalidChecksum(
+            "invalid sha256sum record".into(),
+        ));
+    }
+    let mut hash = [0; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&line[index * 2..index * 2 + 2], 16)
+            .map_err(|_| UpdateError::InvalidChecksum("invalid SHA-256 digest".into()))?;
+    }
+    // The preceding ASCII check also establishes this UTF-8 boundary.
+    Ok((hash, &line[66..]))
+}
+
+fn parse_checksum_manifest(
+    text: &str,
     channel: UpdateChannel,
     current: &Version,
-) -> Result<Option<ReleaseUpdate>, UpdateError> {
-    if release.draft {
-        return Err(UpdateError::InvalidRelease(
-            "draft releases cannot be installed".into(),
-        ));
-    }
-    let (version, asset) = match channel {
-        UpdateChannel::Stable => {
-            if release.prerelease {
-                return Err(UpdateError::InvalidRelease(
-                    "stable channel returned a prerelease".into(),
-                ));
+) -> Result<Option<ParsedRelease>, UpdateError> {
+    let mut saw_any = false;
+    let mut candidate: Option<(Version, String, [u8; 32])> = None;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        saw_any = true;
+        let (hash, name) = parse_checksum_line(line)?;
+        if let Some(version) = installer_version(name) {
+            if candidate.is_some() {
+                return Err(UpdateError::AmbiguousInstaller);
             }
-            let version = parse_version(
-                release
-                    .tag_name
-                    .strip_prefix('v')
-                    .unwrap_or(&release.tag_name),
-            )?;
+            candidate = Some((version, name.to_owned(), hash));
+        }
+    }
+    if !saw_any {
+        return Err(UpdateError::InvalidChecksum("manifest is empty".into()));
+    }
+    let (version, asset_name, expected_hash) = candidate.ok_or(UpdateError::MissingInstaller)?;
+    let tag = match channel {
+        UpdateChannel::Stable => {
             if !version.pre.is_empty() {
                 return Err(UpdateError::InvalidRelease(
-                    "stable tag contains a prerelease version".into(),
+                    "stable channel returned a prerelease version".into(),
                 ));
             }
-            if version.cmp_precedence(current) != Ordering::Greater {
-                return Ok(None);
-            }
-            let name = installer_name(&version);
-            let mut candidates = release.assets.iter().filter(|asset| asset.name == name);
-            let asset = candidates.next().ok_or(UpdateError::MissingInstaller)?;
-            if candidates.next().is_some() {
-                return Err(UpdateError::AmbiguousInstaller);
-            }
-            (version, asset)
+            format!("v{version}")
         }
-        UpdateChannel::Preview => {
-            if release.tag_name != "preview" {
-                return Err(UpdateError::InvalidRelease(
-                    "preview channel returned an unexpected tag".into(),
-                ));
-            }
-            let mut candidates = release
-                .assets
-                .iter()
-                .filter_map(|asset| installer_version(&asset.name).map(|version| (version, asset)));
-            let (version, asset) = candidates.next().ok_or(UpdateError::MissingInstaller)?;
-            if candidates.next().is_some() {
-                return Err(UpdateError::AmbiguousInstaller);
-            }
-            if version.cmp_precedence(current) != Ordering::Greater {
-                return Ok(None);
-            }
-            (version, asset)
-        }
+        UpdateChannel::Preview => "preview".to_owned(),
     };
-    if asset.size == 0 {
-        return Err(UpdateError::InvalidRelease("installer is empty".into()));
+    if version.cmp_precedence(current) != Ordering::Greater {
+        return Ok(None);
     }
-    validate_asset_url(asset)?;
-    let mut manifests = release
-        .assets
-        .iter()
-        .filter(|asset| asset.name == CHECKSUM_NAME);
-    let checksum = manifests.next().ok_or(UpdateError::MissingChecksum)?;
-    if manifests.next().is_some() || checksum.size == 0 || checksum.size > CHECKSUM_LIMIT as u64 {
-        return Err(UpdateError::InvalidChecksum(
-            "ambiguous or invalid manifest size".into(),
-        ));
-    }
-    validate_asset_url(checksum)?;
-    // Pin both files to this release tag, including the rolling preview tag.
-    let installer_url =
-        Url::parse(&asset.browser_download_url).map_err(|_| UpdateError::UnsafeDownloadUrl)?;
-    let checksum_url =
-        Url::parse(&checksum.browser_download_url).map_err(|_| UpdateError::UnsafeDownloadUrl)?;
-    let expected_path = |name: &str| {
-        let mut url = Url::parse("https://github.com").expect("static GitHub URL");
-        url.path_segments_mut()
-            .expect("GitHub URL has path segments")
-            .extend([
-                "msojocs",
-                "rusker-desktop",
-                "releases",
-                "download",
-                &release.tag_name,
-                name,
-            ]);
-        url.path().to_owned()
-    };
-    if installer_url.path() != expected_path(&asset.name)
-        || checksum_url.path() != expected_path(&checksum.name)
-    {
-        return Err(UpdateError::UnsafeDownloadUrl);
-    }
+
+    let mut installer_url =
+        Url::parse("https://github.com").expect("static GitHub URL");
+    installer_url
+        .path_segments_mut()
+        .expect("GitHub URL has path segments")
+        .extend([
+            "msojocs",
+            "rusker-desktop",
+            "releases",
+            "download",
+            &tag,
+            &asset_name,
+        ]);
+    let installer_url: String = installer_url.into();
+    validate_asset_url(&ReleaseAsset {
+        name: asset_name.clone(),
+        size: 1,
+        browser_download_url: installer_url.clone(),
+    })?;
+
     let mut release_url = Url::parse("https://github.com/msojocs/rusker-desktop/releases/tag/")
         .expect("static release URL");
     release_url
         .path_segments_mut()
         .expect("GitHub URL has path segments")
         .pop_if_empty()
-        .push(&release.tag_name);
-    Ok(Some(ReleaseUpdate {
-        channel,
-        version: version.to_string(),
+        .push(&tag);
+
+    Ok(Some(ParsedRelease {
+        version,
+        asset_name,
+        installer_url,
         release_url: release_url.into(),
-        release_notes: release.body.unwrap_or_default(),
-        asset_name: asset.name.clone(),
-        size: asset.size,
-        asset: asset.clone(),
-        checksum: checksum.clone(),
+        expected_hash,
     }))
 }
 
@@ -1050,15 +1311,33 @@ fn validate_asset_url(asset: &ReleaseAsset) -> Result<(), UpdateError> {
     Ok(())
 }
 
-fn allowed_redirect(url: &Url) -> bool {
+fn is_safe_https_origin(url: &Url) -> bool {
     url.scheme() == "https"
         && url.username().is_empty()
         && url.password().is_none()
         && url.port_or_known_default() == Some(443)
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn allowed_redirect(url: &Url) -> bool {
+    is_safe_https_origin(url)
+        && url.host_str().is_some_and(|host| {
+            host == "github.com" || host.ends_with(".githubusercontent.com")
+        })
+}
+
+fn allowed_mirror_redirect(url: &Url, mirror_host: &str) -> bool {
+    is_safe_https_origin(url)
         && url.host_str().is_some_and(|host| {
             host == "github.com"
-                || host == "api.github.com"
                 || host.ends_with(".githubusercontent.com")
+                || host_matches_domain(host, mirror_host)
         })
 }
 
@@ -1108,37 +1387,6 @@ async fn read_limited(response: Response, limit: usize) -> Result<Vec<u8>, Updat
     Ok(bytes)
 }
 
-fn parse_checksum(text: &str, asset_name: &str) -> Result<[u8; 32], UpdateError> {
-    let mut found = None;
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        let bytes = line.as_bytes();
-        if bytes.len() < 67
-            || !bytes[..64].iter().all(u8::is_ascii_hexdigit)
-            || bytes[64] != b' '
-            || !matches!(bytes[65], b' ' | b'*')
-        {
-            return Err(UpdateError::InvalidChecksum(
-                "invalid sha256sum record".into(),
-            ));
-        }
-        // The preceding ASCII check also establishes this UTF-8 boundary.
-        if &line[66..] == asset_name {
-            if found.is_some() {
-                return Err(UpdateError::InvalidChecksum(
-                    "duplicate installer checksum".into(),
-                ));
-            }
-            let mut hash = [0; 32];
-            for (index, byte) in hash.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&line[index * 2..index * 2 + 2], 16)
-                    .map_err(|_| UpdateError::InvalidChecksum("invalid SHA-256 digest".into()))?;
-            }
-            found = Some(hash);
-        }
-    }
-    found.ok_or_else(|| UpdateError::InvalidChecksum("installer checksum is missing".into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,81 +1399,120 @@ mod tests {
         }
     }
 
-    fn release(tag: &str, version: &str, prerelease: bool) -> GithubRelease {
-        GithubRelease {
-            tag_name: tag.into(),
-            draft: false,
-            prerelease,
-            body: Some("Release notes".into()),
-            assets: vec![
-                asset(tag, &installer_name(&parse_version(version).unwrap())),
-                asset(tag, CHECKSUM_NAME),
-            ],
-        }
+    fn manifest_for(version: &str) -> String {
+        let name = installer_name(&parse_version(version).unwrap());
+        format!("{}  {name}\n", "ab".repeat(32))
     }
 
-    fn select(
-        release: GithubRelease,
+    fn parse_manifest(
+        text: &str,
         channel: UpdateChannel,
         current: &str,
-    ) -> Result<Option<ReleaseUpdate>, UpdateError> {
-        select_update(release, channel, &parse_version(current).unwrap())
+    ) -> Result<Option<ParsedRelease>, UpdateError> {
+        parse_checksum_manifest(text, channel, &parse_version(current).unwrap())
     }
 
     #[test]
-    fn channel_endpoints_are_fixed() {
-        assert_eq!(UpdateChannel::Stable.endpoint(), "/releases/latest");
-        assert_eq!(UpdateChannel::Preview.endpoint(), "/releases/tags/preview");
+    fn channel_checksum_urls_avoid_github_api() {
+        assert_eq!(
+            UpdateChannel::Stable.checksum_url(),
+            "https://github.com/msojocs/rusker-desktop/releases/latest/download/SHA256SUMS.txt"
+        );
+        assert_eq!(
+            UpdateChannel::Preview.checksum_url(),
+            "https://github.com/msojocs/rusker-desktop/releases/download/preview/SHA256SUMS.txt"
+        );
+    }
+
+    #[test]
+    fn mirror_sources_rewrite_github_urls_and_restrict_redirects() {
+        let target = "https://github.com/msojocs/rusker-desktop/releases/latest/download/SHA256SUMS.txt";
+        assert_eq!(UpdateSource::GitHub.rewrite_url(target), target);
+
+        let sources: Vec<_> = UpdateSource::all().collect();
+        assert_eq!(sources[0], UpdateSource::GitHub);
+        assert_eq!(sources.len(), 1 + FALLBACK_MIRRORS.len());
+
+        let mirror = UpdateSource::Mirror(FALLBACK_MIRRORS[0]);
+        assert_eq!(
+            mirror.rewrite_url(target),
+            format!("https://gh-proxy.org/{target}")
+        );
+        for url in [
+            "https://gh-proxy.org/https://github.com/file",
+            "https://edge.gh-proxy.org/file",
+            "https://github.com/file",
+            "https://release-assets.githubusercontent.com/file?sig=1",
+        ] {
+            assert!(mirror.allows_redirect(&Url::parse(url).unwrap()), "{url}");
+        }
+        for url in [
+            "http://gh-proxy.org/file",
+            "https://gh-proxy.org.evil.test/file",
+            "https://fakegh-proxy.org/file",
+            "https://gh-proxy.org:444/file",
+            "https://user@gh-proxy.org/file",
+            "https://evil.test/file",
+        ] {
+            assert!(!mirror.allows_redirect(&Url::parse(url).unwrap()), "{url}");
+        }
     }
 
     #[test]
     fn stable_compares_semver_and_ignores_build_metadata() {
-        assert!(select(
-            release("v1.10.0", "1.10.0", false),
-            UpdateChannel::Stable,
-            "1.9.0"
-        )
-        .unwrap()
-        .is_some());
-        for current in ["1.10.0", "2.0.0", "1.10.0+local"] {
-            assert!(select(
-                release("v1.10.0", "1.10.0", false),
-                UpdateChannel::Stable,
-                current
-            )
+        let update = parse_manifest(&manifest_for("1.10.0"), UpdateChannel::Stable, "1.9.0")
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(update.version.to_string(), "1.10.0");
+        assert_eq!(
+            update.installer_url,
+            "https://github.com/msojocs/rusker-desktop/releases/download/v1.10.0/rusker-desktop-1.10.0-windows-x64-setup.exe"
+        );
+        assert_eq!(
+            update.release_url,
+            "https://github.com/msojocs/rusker-desktop/releases/tag/v1.10.0"
+        );
+        for current in ["1.10.0", "2.0.0", "1.10.0+local"] {
+            assert!(
+                parse_manifest(&manifest_for("1.10.0"), UpdateChannel::Stable, current)
+                    .unwrap()
+                    .is_none()
+            );
         }
-        assert!(select(
-            release("v1.0.0", "1.0.0", false),
-            UpdateChannel::Stable,
-            "1.0.0-preview.9"
-        )
-        .unwrap()
-        .is_some());
+        assert!(
+            parse_manifest(&manifest_for("1.0.0"), UpdateChannel::Stable, "1.0.0-preview.9")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
-    fn preview_version_comes_from_installer_not_rolling_tag_or_notes() {
-        let mut data = release("preview", "1.2.0-preview.10", true);
-        data.body = Some("Version 99.0.0".into());
-        let update = select(data, UpdateChannel::Preview, "1.2.0-preview.9")
-            .unwrap()
-            .unwrap();
-        assert_eq!(update.version, "1.2.0-preview.10");
+    fn preview_version_comes_from_installer_manifest_and_pins_preview_tag() {
+        let update = parse_manifest(
+            &manifest_for("1.2.0-preview.10"),
+            UpdateChannel::Preview,
+            "1.2.0-preview.9",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(update.version.to_string(), "1.2.0-preview.10");
+        assert_eq!(
+            update.installer_url,
+            "https://github.com/msojocs/rusker-desktop/releases/download/preview/rusker-desktop-1.2.0-preview.10-windows-x64-setup.exe"
+        );
         assert_eq!(
             update.release_url,
             "https://github.com/msojocs/rusker-desktop/releases/tag/preview"
         );
-        assert!(select(
-            release("preview", "1.2.0-preview.10", true),
+        assert!(parse_manifest(
+            &manifest_for("1.2.0-preview.10"),
             UpdateChannel::Preview,
             "1.2.0"
         )
         .unwrap()
         .is_none());
-        assert!(select(
-            release("preview", "1.2.0-preview.10", true),
+        assert!(parse_manifest(
+            &manifest_for("1.2.0-preview.10"),
             UpdateChannel::Preview,
             "1.2.0-preview.10+local"
         )
@@ -1234,43 +1521,19 @@ mod tests {
     }
 
     #[test]
-    fn channel_rules_reject_drafts_wrong_tags_and_stable_prereleases() {
-        for channel in [UpdateChannel::Stable, UpdateChannel::Preview] {
-            let mut data = release(
-                if channel == UpdateChannel::Stable {
-                    "v2.0.0"
-                } else {
-                    "preview"
-                },
-                "2.0.0",
-                false,
-            );
-            data.draft = true;
-            assert!(matches!(
-                select(data, channel, "1.0.0"),
-                Err(UpdateError::InvalidRelease(_))
-            ));
-        }
+    fn stable_channel_rejects_prerelease_versions_in_manifest() {
         assert!(matches!(
-            select(
-                release("v2.0.0", "2.0.0", true),
+            parse_manifest(
+                &manifest_for("2.0.0-rc.1"),
                 UpdateChannel::Stable,
                 "1.0.0"
             ),
             Err(UpdateError::InvalidRelease(_))
         ));
         assert!(matches!(
-            select(
-                release("v2.0.0-rc.1", "2.0.0-rc.1", false),
+            parse_manifest(
+                &manifest_for("2.0.0-preview.1"),
                 UpdateChannel::Stable,
-                "1.0.0"
-            ),
-            Err(UpdateError::InvalidRelease(_))
-        ));
-        assert!(matches!(
-            select(
-                release("v2.0.0", "2.0.0", true),
-                UpdateChannel::Preview,
                 "1.0.0"
             ),
             Err(UpdateError::InvalidRelease(_))
@@ -1298,48 +1561,21 @@ mod tests {
         ] {
             assert!(installer_version(name).is_none(), "{name}");
         }
-        let mut data = release("v2.0.0", "2.0.1", false);
+        let digest = "ab".repeat(32);
         assert!(matches!(
-            select(data, UpdateChannel::Stable, "1.0.0"),
+            parse_manifest(
+                &format!("{digest}  rusker-desktop-2.0.0-linux-x64-setup.exe\n"),
+                UpdateChannel::Stable,
+                "1.0.0"
+            ),
             Err(UpdateError::MissingInstaller)
         ));
-        data = release("preview", "2.0.0-preview.1", true);
-        data.assets.push(asset(
-            "preview",
-            "rusker-desktop-2.0.0-preview.2-windows-x64-setup.exe",
-        ));
+        let ambiguous = format!(
+            "{digest}  rusker-desktop-2.0.0-preview.1-windows-x64-setup.exe\n{digest}  rusker-desktop-2.0.0-preview.2-windows-x64-setup.exe\n"
+        );
         assert!(matches!(
-            select(data, UpdateChannel::Preview, "1.0.0"),
+            parse_manifest(&ambiguous, UpdateChannel::Preview, "1.0.0"),
             Err(UpdateError::AmbiguousInstaller)
-        ));
-    }
-
-    #[test]
-    fn rejects_missing_duplicate_empty_or_unsafe_assets() {
-        let mut data = release("v2.0.0", "2.0.0", false);
-        data.assets.pop();
-        assert!(matches!(
-            select(data, UpdateChannel::Stable, "1.0.0"),
-            Err(UpdateError::MissingChecksum)
-        ));
-        let mut data = release("v2.0.0", "2.0.0", false);
-        data.assets.push(data.assets[0].clone());
-        assert!(matches!(
-            select(data, UpdateChannel::Stable, "1.0.0"),
-            Err(UpdateError::AmbiguousInstaller)
-        ));
-        let mut data = release("v2.0.0", "2.0.0", false);
-        data.assets[0].size = 0;
-        assert!(matches!(
-            select(data, UpdateChannel::Stable, "1.0.0"),
-            Err(UpdateError::InvalidRelease(_))
-        ));
-        let mut data = release("v2.0.0", "2.0.0", false);
-        data.assets[1].browser_download_url =
-            format!("https://github.com{DOWNLOAD_PREFIX}other/{CHECKSUM_NAME}");
-        assert!(matches!(
-            select(data, UpdateChannel::Stable, "1.0.0"),
-            Err(UpdateError::UnsafeDownloadUrl)
         ));
     }
 
@@ -1358,7 +1594,14 @@ mod tests {
             "https://github.com/msojocs/rusker-desktop/releases/download/preview/SHA256SUMS.txt#fragment",
             "https://github.com/msojocs/rusker-desktop/releases/download/preview/../SHA256SUMS.txt",
         ] {
-            assert!(validate_asset_url(&ReleaseAsset { browser_download_url: url.into(), ..valid.clone() }).is_err(), "{url}");
+            assert!(
+                validate_asset_url(&ReleaseAsset {
+                    browser_download_url: url.into(),
+                    ..valid.clone()
+                })
+                .is_err(),
+                "{url}"
+            );
         }
     }
 
@@ -1392,30 +1635,41 @@ mod tests {
                 "{}  other.exe\r\n{digest}{separator}{name}\r\n",
                 "00".repeat(32)
             );
-            assert_eq!(parse_checksum(&text, name).unwrap(), [0xab; 32]);
+            let parsed = parse_manifest(&text, UpdateChannel::Stable, "1.0.0")
+                .unwrap()
+                .unwrap();
+            assert_eq!(parsed.expected_hash, [0xab; 32]);
         }
-        assert_eq!(
-            parse_checksum(&format!("{}  {name}", "AB".repeat(32)), name).unwrap(),
-            [0xab; 32]
-        );
+        let parsed = parse_manifest(
+            &format!("{}  {name}", "AB".repeat(32)),
+            UpdateChannel::Stable,
+            "1.0.0",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.expected_hash, [0xab; 32]);
     }
 
     #[test]
-    fn checksum_rejects_bad_hashes_duplicates_and_inexact_names() {
-        let name = "installer.exe";
+    fn checksum_rejects_bad_hashes_html_duplicates_and_inexact_names() {
+        let name = "rusker-desktop-1.2.3-windows-x64-setup.exe";
         let digest = "ab".repeat(32);
         for text in [
             String::new(),
+            "<html><body>502 Bad Gateway</body></html>".to_owned(),
             format!("{digest}  other.exe"),
-            format!("{digest}  ./installer.exe"),
-            format!("{digest}  installer.exe.sig"),
+            format!("{digest}  ./{name}"),
+            format!("{digest}  {name}.sig"),
             format!("{digest}  {name}\n{digest} *{name}"),
             format!("{}  {name}", "x".repeat(64)),
             format!("{}  {name}", "é".repeat(32)),
             format!("abc  {name}"),
             format!("{digest} {name}"),
         ] {
-            assert!(parse_checksum(&text, name).is_err(), "{text}");
+            assert!(
+                parse_manifest(&text, UpdateChannel::Stable, "1.0.0").is_err(),
+                "{text}"
+            );
         }
     }
 
@@ -1684,7 +1938,7 @@ mod tests {
             &partial,
             &progress,
             test_multipart_config(),
-            |_| true,
+            RedirectScope::AllowAll,
         )
         .await
         .unwrap();
@@ -1721,7 +1975,7 @@ mod tests {
             &partial,
             &progress,
             test_multipart_config(),
-            |_| true,
+            RedirectScope::AllowAll,
         )
         .await
         .unwrap();
@@ -1752,7 +2006,7 @@ mod tests {
             &partial,
             &progress,
             test_multipart_config(),
-            |_| true,
+            RedirectScope::AllowAll,
         )
         .await
         .unwrap();
@@ -1782,7 +2036,7 @@ mod tests {
             &partial,
             &progress,
             test_multipart_config(),
-            |_| true,
+            RedirectScope::AllowAll,
         )
         .await
         .unwrap();
@@ -1810,7 +2064,7 @@ mod tests {
             &partial,
             &Arc::new(tx),
             test_multipart_config(),
-            |_| true,
+            RedirectScope::AllowAll,
         )
         .await
         .unwrap_err();
@@ -1829,11 +2083,251 @@ mod tests {
             &partial,
             &Arc::new(tx),
             test_multipart_config(),
-            |_| true,
+            RedirectScope::AllowAll,
         )
         .await
         .unwrap_err();
         assert!(matches!(err, UpdateError::InvalidRelease(_)), "{err:?}");
         server.abort();
+    }
+
+    #[derive(Clone)]
+    enum MockCheckBehavior {
+        Status(u16),
+        HtmlErrorPage,
+        ServeManifest {
+            manifest: String,
+            installer_size: u64,
+            head_method_not_allowed: bool,
+        },
+    }
+
+    async fn spawn_mock_check_server(
+        behavior: MockCheckBehavior,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let behavior = behavior.clone();
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    hits.fetch_add(1, AtomicOrdering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut first_line = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = first_line.next().unwrap_or("GET");
+                    let path = first_line.next().unwrap_or("/");
+
+                    match behavior {
+                        MockCheckBehavior::Status(code) => {
+                            let resp = format!(
+                                "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                        MockCheckBehavior::HtmlErrorPage => {
+                            let body = "<html><body>Mirror temporarily unavailable</body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                        MockCheckBehavior::ServeManifest {
+                            manifest,
+                            installer_size,
+                            head_method_not_allowed,
+                        } => {
+                            if path.ends_with(CHECKSUM_NAME) {
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                                    manifest.len()
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                            } else if method == "HEAD" {
+                                if head_method_not_allowed {
+                                    let resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = socket.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {installer_size}\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = socket.write_all(resp.as_bytes()).await;
+                                }
+                            } else if parse_request_range(&req) == Some((0, 0)) {
+                                let resp = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{installer_size}\r\nContent-Length: 1\r\nConnection: close\r\n\r\nX"
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                            } else {
+                                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    #[tokio::test]
+    async fn check_falls_back_to_healthy_mirror_and_probes_size_via_range_on_405() {
+        let client = test_http_client();
+        let (direct_base, direct_hits, direct_srv) =
+            spawn_mock_check_server(MockCheckBehavior::Status(503)).await;
+        let (broken_mirror_base, broken_hits, broken_srv) =
+            spawn_mock_check_server(MockCheckBehavior::HtmlErrorPage).await;
+        let (good_mirror_base, good_hits, good_srv) = spawn_mock_check_server(
+            MockCheckBehavior::ServeManifest {
+                manifest: manifest_for("2.1.0"),
+                installer_size: 42_000,
+                head_method_not_allowed: true,
+            },
+        )
+        .await;
+
+        let make_rewrite = |base: String| {
+            move |github_url: &str| {
+                let parsed = Url::parse(github_url).unwrap();
+                format!("{base}{}", parsed.path())
+            }
+        };
+
+        let candidates: Vec<(&Client, String, bool, Box<dyn Fn(&str) -> String>)> = vec![
+            (
+                &client,
+                format!("{direct_base}/{CHECKSUM_NAME}"),
+                true,
+                Box::new(make_rewrite(direct_base)),
+            ),
+            (
+                &client,
+                format!("{broken_mirror_base}/{CHECKSUM_NAME}"),
+                false,
+                Box::new(make_rewrite(broken_mirror_base)),
+            ),
+            (
+                &client,
+                format!("{good_mirror_base}/{CHECKSUM_NAME}"),
+                false,
+                Box::new(make_rewrite(good_mirror_base)),
+            ),
+        ];
+
+        let update = check_with_fallback(
+            &candidates,
+            UpdateChannel::Stable,
+            &parse_version("1.0.0").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(update.version, "2.1.0");
+        assert_eq!(update.size, 42_000);
+        assert_eq!(direct_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(broken_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(good_hits.load(AtomicOrdering::SeqCst), 3); // GET manifest + HEAD 405 + GET Range 0-0
+
+        direct_srv.abort();
+        broken_srv.abort();
+        good_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_404_returns_none_without_calling_mirrors() {
+        let client = test_http_client();
+        let (direct_base, direct_hits, direct_srv) =
+            spawn_mock_check_server(MockCheckBehavior::Status(404)).await;
+        let (mirror_base, mirror_hits, mirror_srv) = spawn_mock_check_server(
+            MockCheckBehavior::ServeManifest {
+                manifest: manifest_for("2.1.0"),
+                installer_size: 42_000,
+                head_method_not_allowed: false,
+            },
+        )
+        .await;
+
+        let candidates: Vec<(&Client, String, bool, Box<dyn Fn(&str) -> String>)> = vec![
+            (
+                &client,
+                format!("{direct_base}/{CHECKSUM_NAME}"),
+                true,
+                Box::new(move |_| format!("{direct_base}/installer")),
+            ),
+            (
+                &client,
+                format!("{mirror_base}/{CHECKSUM_NAME}"),
+                false,
+                Box::new(move |_| format!("{mirror_base}/installer")),
+            ),
+        ];
+
+        let result = check_with_fallback(
+            &candidates,
+            UpdateChannel::Preview,
+            &parse_version("1.0.0").unwrap(),
+        )
+        .await
+        .unwrap();
+
+        assert!(result.is_none());
+        assert_eq!(direct_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(mirror_hits.load(AtomicOrdering::SeqCst), 0);
+
+        direct_srv.abort();
+        mirror_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn download_falls_back_to_mirror_when_direct_corrupts_or_fails() {
+        let payload = test_payload(24 * 1024 + 13);
+        let expected_hash = sha256_of(&payload);
+        let (bad_url, _, bad_server) =
+            spawn_mock_server(payload.clone(), MockBehavior::CorruptLastByte).await;
+        let (good_url, _, good_server) =
+            spawn_mock_server(payload.clone(), MockBehavior::Normal).await;
+
+        let client = test_http_client();
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("fallback.partial");
+        let (tx, rx) = watch::channel(DownloadProgress::default());
+        let progress = Arc::new(tx);
+
+        let candidates = vec![
+            (&client, bad_url, RedirectScope::AllowAll),
+            (&client, good_url, RedirectScope::AllowAll),
+        ];
+        download_with_fallback(
+            &candidates,
+            payload.len() as u64,
+            expected_hash,
+            &partial,
+            &progress,
+            test_multipart_config(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(std::fs::read(&partial).unwrap(), payload);
+        assert_eq!(rx.borrow().downloaded_bytes, payload.len() as u64);
+
+        bad_server.abort();
+        good_server.abort();
     }
 }
