@@ -2698,7 +2698,6 @@ impl RuskerApp {
             .p_6()
             .child(content)
     }
-
 }
 
 /// Transparent list action using the shared theme's hover and pressed colors.

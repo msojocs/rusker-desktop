@@ -2,14 +2,14 @@ mod daemon_config;
 mod state;
 
 pub use daemon_config::validate_daemon_config;
-pub use state::{
-    EngineRecovery, NvidiaGpuStatus, ProxyApplyOutcome, RuntimeHostSnapshot, WslDistribution,
-};
-pub(crate) use state::{EngineSession, ProxyStatus, RecoveryStatus, ResourceSaver};
 use daemon_config::{
     editable_daemon_config, merge_managed_keys, parse_editable_daemon_config,
     restored_daemon_config,
 };
+pub use state::{
+    EngineRecovery, NvidiaGpuStatus, ProxyApplyOutcome, RuntimeHostSnapshot, WslDistribution,
+};
+pub(crate) use state::{EngineSession, ProxyStatus, RecoveryStatus, ResourceSaver};
 
 use std::{
     collections::BTreeMap,

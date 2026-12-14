@@ -1250,8 +1250,7 @@ fn parse_checksum_manifest(
         return Ok(None);
     }
 
-    let mut installer_url =
-        Url::parse("https://github.com").expect("static GitHub URL");
+    let mut installer_url = Url::parse("https://github.com").expect("static GitHub URL");
     installer_url
         .path_segments_mut()
         .expect("GitHub URL has path segments")
@@ -1327,9 +1326,9 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
 
 fn allowed_redirect(url: &Url) -> bool {
     is_safe_https_origin(url)
-        && url.host_str().is_some_and(|host| {
-            host == "github.com" || host.ends_with(".githubusercontent.com")
-        })
+        && url
+            .host_str()
+            .is_some_and(|host| host == "github.com" || host.ends_with(".githubusercontent.com"))
 }
 
 fn allowed_mirror_redirect(url: &Url, mirror_host: &str) -> bool {
@@ -1426,7 +1425,8 @@ mod tests {
 
     #[test]
     fn mirror_sources_rewrite_github_urls_and_restrict_redirects() {
-        let target = "https://github.com/msojocs/rusker-desktop/releases/latest/download/SHA256SUMS.txt";
+        let target =
+            "https://github.com/msojocs/rusker-desktop/releases/latest/download/SHA256SUMS.txt";
         assert_eq!(UpdateSource::GitHub.rewrite_url(target), target);
 
         let sources: Vec<_> = UpdateSource::all().collect();
@@ -1479,11 +1479,13 @@ mod tests {
                     .is_none()
             );
         }
-        assert!(
-            parse_manifest(&manifest_for("1.0.0"), UpdateChannel::Stable, "1.0.0-preview.9")
-                .unwrap()
-                .is_some()
-        );
+        assert!(parse_manifest(
+            &manifest_for("1.0.0"),
+            UpdateChannel::Stable,
+            "1.0.0-preview.9"
+        )
+        .unwrap()
+        .is_some());
     }
 
     #[test]
@@ -1523,11 +1525,7 @@ mod tests {
     #[test]
     fn stable_channel_rejects_prerelease_versions_in_manifest() {
         assert!(matches!(
-            parse_manifest(
-                &manifest_for("2.0.0-rc.1"),
-                UpdateChannel::Stable,
-                "1.0.0"
-            ),
+            parse_manifest(&manifest_for("2.0.0-rc.1"), UpdateChannel::Stable, "1.0.0"),
             Err(UpdateError::InvalidRelease(_))
         ));
         assert!(matches!(
@@ -2192,14 +2190,13 @@ mod tests {
             spawn_mock_check_server(MockCheckBehavior::Status(503)).await;
         let (broken_mirror_base, broken_hits, broken_srv) =
             spawn_mock_check_server(MockCheckBehavior::HtmlErrorPage).await;
-        let (good_mirror_base, good_hits, good_srv) = spawn_mock_check_server(
-            MockCheckBehavior::ServeManifest {
+        let (good_mirror_base, good_hits, good_srv) =
+            spawn_mock_check_server(MockCheckBehavior::ServeManifest {
                 manifest: manifest_for("2.1.0"),
                 installer_size: 42_000,
                 head_method_not_allowed: true,
-            },
-        )
-        .await;
+            })
+            .await;
 
         let make_rewrite = |base: String| {
             move |github_url: &str| {
@@ -2208,7 +2205,8 @@ mod tests {
             }
         };
 
-        let candidates: Vec<(&Client, String, bool, Box<dyn Fn(&str) -> String>)> = vec![
+        type TestCheckCandidate<'a> = (&'a Client, String, bool, Box<dyn Fn(&str) -> String>);
+        let candidates: Vec<TestCheckCandidate<'_>> = vec![
             (
                 &client,
                 format!("{direct_base}/{CHECKSUM_NAME}"),
@@ -2254,16 +2252,16 @@ mod tests {
         let client = test_http_client();
         let (direct_base, direct_hits, direct_srv) =
             spawn_mock_check_server(MockCheckBehavior::Status(404)).await;
-        let (mirror_base, mirror_hits, mirror_srv) = spawn_mock_check_server(
-            MockCheckBehavior::ServeManifest {
+        let (mirror_base, mirror_hits, mirror_srv) =
+            spawn_mock_check_server(MockCheckBehavior::ServeManifest {
                 manifest: manifest_for("2.1.0"),
                 installer_size: 42_000,
                 head_method_not_allowed: false,
-            },
-        )
-        .await;
+            })
+            .await;
 
-        let candidates: Vec<(&Client, String, bool, Box<dyn Fn(&str) -> String>)> = vec![
+        type TestCheckCandidate<'a> = (&'a Client, String, bool, Box<dyn Fn(&str) -> String>);
+        let candidates: Vec<TestCheckCandidate<'_>> = vec![
             (
                 &client,
                 format!("{direct_base}/{CHECKSUM_NAME}"),

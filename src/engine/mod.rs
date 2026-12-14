@@ -50,10 +50,7 @@ impl EngineError {
         }
     }
 
-    pub(crate) fn from_bollard(
-        action: impl Into<String>,
-        error: bollard::errors::Error,
-    ) -> Self {
+    pub(crate) fn from_bollard(action: impl Into<String>, error: bollard::errors::Error) -> Self {
         if is_bollard_transport_error(&error) {
             Self::Transport {
                 action: action.into(),

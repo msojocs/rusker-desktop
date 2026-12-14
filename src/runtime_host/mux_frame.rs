@@ -36,7 +36,9 @@ pub(super) fn parse_header(header: &[u8; HEADER_LEN]) -> (u8, u32, usize) {
 /// Reads and validates one frame. Not cancel-safe: callers must only run this
 /// in a dedicated reader task (or time out an unestablished handshake before
 /// the steady-state reader starts).
-pub(super) async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, u32, Vec<u8>)> {
+pub(super) async fn read_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<(u8, u32, Vec<u8>)> {
     let mut header = [0; HEADER_LEN];
     reader.read_exact(&mut header).await?;
     let (kind, id, len) = parse_header(&header);

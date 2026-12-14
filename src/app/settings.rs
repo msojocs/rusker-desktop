@@ -297,9 +297,7 @@ struct SettingsApplyPlan {
 
 impl SettingsApplyPlan {
     fn needs_runtime(&self) -> bool {
-        !self.integration_changes.is_empty()
-            || self.disk_move.is_some()
-            || self.apply_engine_config
+        !self.integration_changes.is_empty() || self.disk_move.is_some() || self.apply_engine_config
     }
 }
 

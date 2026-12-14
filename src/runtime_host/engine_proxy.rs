@@ -389,13 +389,7 @@ mod session {
                 match message {
                     Inbound::Data(data) if open => {
                         if to_proxy.write_all(&data).await.is_ok() {
-                            if session
-                                .0
-                                .output
-                                .send(frame(CREDIT, id, &[]))
-                                .await
-                                .is_err()
-                            {
+                            if session.0.output.send(frame(CREDIT, id, &[])).await.is_err() {
                                 session.close();
                                 return;
                             }
@@ -698,7 +692,10 @@ mod tests {
                     let mut req = Vec::new();
                     proxy_side.read_to_end(&mut req).await.unwrap();
                     assert_eq!(req, b"GET http://example.test/ HTTP/1.1\r\n\r\n");
-                    proxy_side.write_all(&vec![0x5a; response_len]).await.unwrap();
+                    proxy_side
+                        .write_all(&vec![0x5a; response_len])
+                        .await
+                        .unwrap();
                     proxy_side.shutdown().await.unwrap();
                 },
             ));
@@ -708,7 +705,11 @@ mod tests {
             let mut wire = Vec::new();
             wire.extend_from_slice(&frame(READY, 0, &[]));
             wire.extend_from_slice(&frame(OPEN, 1, &[]));
-            wire.extend_from_slice(&frame(DATA, 1, b"GET http://example.test/ HTTP/1.1\r\n\r\n"));
+            wire.extend_from_slice(&frame(
+                DATA,
+                1,
+                b"GET http://example.test/ HTTP/1.1\r\n\r\n",
+            ));
             wire.extend_from_slice(&frame(EOF, 1, &[]));
             for chunk in wire.chunks(3) {
                 vm_write.write_all(chunk).await.unwrap();

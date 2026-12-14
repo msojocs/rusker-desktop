@@ -2,7 +2,7 @@
 name = "rusker-desktop"
 version = "0.2.3"
 edition = "2021"
-rust-version = "1.92"
+rust-version = "1.100"
 description = "An open-source, cross-platform container desktop manager"
 license = "Apache-2.0"
 
@@ -20,7 +20,7 @@ bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 futures-util = "0.3"
-gpui-kit = { version = "0.9.0", features = ["tree-sitter", "tree-sitter-yaml"] }
+gpui-kit = { version = "0.12.0", features = ["tree-sitter", "tree-sitter-yaml"] }
 httparse = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
@@ -77,6 +77,5 @@ gpui-component = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
 gpui-kit-assets = { opt-level = 3 }
 gpui-pre-platform = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
