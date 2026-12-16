@@ -572,6 +572,7 @@ impl RuskerApp {
             },
         };
         this.apply_placeholders(window, cx);
+        this.check_for_updates_on_startup(cx);
         this
     }
 
@@ -3069,6 +3070,9 @@ impl RuskerApp {
                     ),
             )
             .child(drag_region(div().id("app-bar-drag")).flex_1().h_full())
+            .when_some(self.render_app_bar_update_button(cx), |this, pill| {
+                this.child(pill)
+            })
             .child(
                 div()
                     .id("app-bar-settings")

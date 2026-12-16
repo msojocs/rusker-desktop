@@ -65,3 +65,54 @@ updates.reveal:
 updates.failed:
   en: "Update failed: %{error}"
   zh-CN: "更新失败：%{error}"
+updates.dialog.available_title:
+  en: "Update available"
+  zh-CN: "发现新版本"
+updates.dialog.downloading_title:
+  en: "Downloading update"
+  zh-CN: "正在下载更新"
+updates.dialog.ready_title:
+  en: "Update ready"
+  zh-CN: "更新已就绪"
+updates.dialog.version_change:
+  en: "v%{current} → v%{next}"
+  zh-CN: "v%{current} → v%{next}"
+updates.dialog.no_notes:
+  en: "No release notes were included. Open GitHub Releases to view full details."
+  zh-CN: "未附带发布说明，可点击“发布说明”在 GitHub Releases 查看完整详情。"
+updates.dialog.background_hint:
+  en: "SHA-256 will be verified automatically after download. You can continue working in the background."
+  zh-CN: "下载完成后将自动校验 SHA-256，可切换到后台继续使用。"
+updates.dialog.later:
+  en: "Later"
+  zh-CN: "稍后再说"
+updates.dialog.close:
+  en: "Close"
+  zh-CN: "关闭"
+updates.dialog.download_background:
+  en: "Download in background"
+  zh-CN: "后台下载"
+updates.dialog.continue_background:
+  en: "Continue in background"
+  zh-CN: "后台继续"
+updates.view_details:
+  en: "View details"
+  zh-CN: "查看详情"
+updates.downloading_percent:
+  en: "Downloading %{percent}%"
+  zh-CN: "下载中 %{percent}%"
+updates.ready_badge:
+  en: "Update ready"
+  zh-CN: "更新就绪"
+updates.tooltip.available:
+  en: "New version v%{version} is available — click to view"
+  zh-CN: "发现新版本 v%{version}，点击查看"
+updates.tooltip.downloading:
+  en: "Downloading v%{version} in background (%{downloaded} / %{total}) — click to view"
+  zh-CN: "正在后台下载 v%{version}（%{downloaded} / %{total}），点击查看详情"
+updates.tooltip.ready:
+  en: "v%{version} is downloaded and verified — click to save installer"
+  zh-CN: "v%{version} 已下载并校验完成，点击保存安装包"
+updates.notify.ready:
+  en: "Rusker v%{version} downloaded and verified. Click the update button in the top bar to save the installer."
+  zh-CN: "Rusker v%{version} 已下载并校验完成，可点击顶部更新按钮保存安装包。"
