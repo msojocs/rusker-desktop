@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use tokio::process::Command;
 
 const BIND_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const DOCKER_SOCKET_PATH: &str = "/var/run/docker.sock";
 const BIND_CHECK_SCRIPT: &str = r#"p=$1; [ -e "$p" ] && { [ -f "$p" ] || [ -d "$p" ]; }"#;
+const SOCKET_CHECK_SCRIPT: &str = r#"p=$1; [ -S "$p" ]"#;
 
 /// Translates source bind declarations into mounts usable by the managed WSL distro.
 /// No filesystem changes are performed here.
@@ -150,6 +152,15 @@ fn normalize_source(source: &str) -> Option<String> {
     if source.is_empty() || source.chars().any(char::is_control) || has_parent_component(source) {
         return None;
     }
+    if matches!(
+        source,
+        "/var/run/docker.sock"
+            | "/run/docker.sock"
+            | "//var/run/docker.sock"
+            | "//run/docker.sock"
+    ) {
+        return Some(DOCKER_SOCKET_PATH.to_owned());
+    }
     if let Some(path) = crate::runtime_host::to_wsl_path(source) {
         return Some(path);
     }
@@ -214,7 +225,16 @@ fn unsupported_options(detail: &str) -> EngineError {
     )
 }
 
-/// Checks that each source exists in the managed distro and is a regular file or directory.
+fn check_script(path: &str) -> &'static str {
+    if path == DOCKER_SOCKET_PATH {
+        SOCKET_CHECK_SCRIPT
+    } else {
+        BIND_CHECK_SCRIPT
+    }
+}
+
+/// Checks that each source exists in the managed distro and is a regular file,
+/// directory, or (for the Docker daemon socket) a Unix socket.
 /// The path is passed as a distinct argv value and is never interpolated into shell source.
 pub(super) async fn check_bind_paths(mounts: &[Mount]) -> Result<(), EngineError> {
     #[cfg(windows)]
@@ -228,7 +248,7 @@ pub(super) async fn check_bind_paths(mounts: &[Mount]) -> Result<(), EngineError
                 "--exec",
                 "sh",
                 "-c",
-                BIND_CHECK_SCRIPT,
+                check_script(path),
                 "rusker-bind-check",
                 path,
             ]);
@@ -304,8 +324,49 @@ mod tests {
     }
 
     #[test]
+    fn plans_docker_socket_bind_mount_variants() {
+        let input = inspect(json!({
+            "Mounts": [
+                {"Type": "bind", "Source": "/mnt/d/Gitlab/gitlab-runner/cache", "Destination": "/cache", "RW": true, "Propagation": "rprivate"},
+                {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock", "RW": true, "Propagation": "rprivate"},
+                {"Type": "volume", "Name": "0e680e06", "Source": "/var/lib/docker/volumes/0e680e06/_data", "Destination": "/home/gitlab-runner", "RW": true}
+            ],
+            "HostConfig": {
+                "Binds": [
+                    "/mnt/d/Gitlab/gitlab-runner/cache:/cache:rw",
+                    "/run/docker.sock:/var/run/docker.sock:rw"
+                ]
+            }
+        }));
+        let mounts = bind_mounts(&input).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(
+            mounts[0].source.as_deref(),
+            Some("/mnt/d/Gitlab/gitlab-runner/cache")
+        );
+        assert_eq!(mounts[1].source.as_deref(), Some("/var/run/docker.sock"));
+        assert_eq!(mounts[1].target.as_deref(), Some("/var/run/docker.sock"));
+        assert_eq!(mounts[1].read_only, Some(false));
+        assert_eq!(
+            normalize_source("//var/run/docker.sock").as_deref(),
+            Some("/var/run/docker.sock")
+        );
+        assert_eq!(
+            normalize_source("//run/docker.sock").as_deref(),
+            Some("/var/run/docker.sock")
+        );
+        assert_eq!(check_script("/var/run/docker.sock"), SOCKET_CHECK_SCRIPT);
+        assert_eq!(check_script("/mnt/d/data"), BIND_CHECK_SCRIPT);
+    }
+
+    #[test]
     fn rejects_unsupported_sources_options_and_path_escape() {
-        for source in ["/var/lib/data", "\\\\server\\share", "C:\\..\\secret"] {
+        for source in [
+            "/var/lib/data",
+            "/var/run/other.sock",
+            "\\\\server\\share",
+            "C:\\..\\secret",
+        ] {
             assert!(normalize_source(source).is_none(), "{source}");
         }
         for declaration in ["C:\\data:/data:z", "C:\\data:/data:rshared:shared"] {
