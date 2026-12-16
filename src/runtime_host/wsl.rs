@@ -134,6 +134,14 @@ fi
         i=$((i + 1))
     done
 ) &
+# Export the in-VM relay in dockerd's environment too: embedded BuildKit reads
+# HTTP(S)_PROXY via Go's http.ProxyFromEnvironment rather than daemon.json's
+# `proxies` block, while NO_PROXY is evaluated on the Windows side.
+export HTTP_PROXY="__ENGINE_PROXY_URL__"
+export HTTPS_PROXY="__ENGINE_PROXY_URL__"
+export http_proxy="__ENGINE_PROXY_URL__"
+export https_proxy="__ENGINE_PROXY_URL__"
+unset NO_PROXY no_proxy
 exec /usr/bin/dockerd --host=unix:///var/run/docker.sock --host="unix://$SHARED/docker.sock"
 "#;
 
@@ -1912,9 +1920,11 @@ async fn image_version() -> Option<String> {
     .map(|output| decode(&output.stdout).trim().to_string())
 }
 
-/// The supervisor with the data disk mount script inlined; `$1` is the WWID.
+/// The supervisor with the data disk mount script and engine proxy URL inlined; `$1` is the WWID.
 fn rendered_supervisor_script() -> String {
-    SUPERVISOR_SCRIPT.replace("__MOUNT_DATA_DISK__", data_disk::MOUNT_SCRIPT)
+    SUPERVISOR_SCRIPT
+        .replace("__MOUNT_DATA_DISK__", data_disk::MOUNT_SCRIPT)
+        .replace("__ENGINE_PROXY_URL__", engine_proxy::ENGINE_PROXY_URL)
 }
 
 fn prepare_empty_directory(path: &Path) -> Result<(), RuntimeHostError> {
@@ -2285,8 +2295,17 @@ mod tests {
         // The data disk is mounted before dockerd can touch /var/lib/docker.
         let rendered = rendered_supervisor_script();
         assert!(!rendered.contains("__MOUNT_DATA_DISK__"));
+        assert!(!rendered.contains("__ENGINE_PROXY_URL__"));
         let mount = rendered.find("mount --bind").expect("mount");
-        assert!(mount < rendered.find("exec /usr/bin/dockerd").expect("dockerd"));
+        let dockerd = rendered.find("exec /usr/bin/dockerd").expect("dockerd");
+        assert!(mount < dockerd);
+        for var in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            let line = format!("export {var}=\"{}\"", engine_proxy::ENGINE_PROXY_URL);
+            let pos = rendered.find(&line).expect("proxy export");
+            assert!(pos < dockerd);
+        }
+        let unset = rendered.find("unset NO_PROXY no_proxy").expect("unset");
+        assert!(unset < dockerd);
     }
 
     #[test]
