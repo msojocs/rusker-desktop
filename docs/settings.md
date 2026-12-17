@@ -105,7 +105,22 @@ dockerd（rusker 发行版）
 - 容器创建请求里已经显式设置的变量优先。例如请求设置 `HTTP_PROXY=http://custom:8080` 或 `NO_PROXY=internal` 时，Rusker 保留该值，只补齐其余代理变量。
 - 只修改新容器；已有容器需要重新创建。
 - Rusker 仍会把代理写入 Docker CLI 的 `config.json`（`proxies.default`），供 `docker run`、Docker CLI 的构建参数以及非受管环境使用。
-- 通过 WSL 集成直接连接 `/mnt/wsl/rusker/docker.sock` 的客户端不经过 Windows named pipe；这类客户端需要在各自环境中设置代理环境变量，或使用对应的 Docker 客户端配置。
+- 容器内的 `127.0.0.1` 指容器自身。代理只监听 Windows 本机回环地址时，容器内无法连接；请改用容器可达的地址（例如 Windows 的局域网 IP），并确认代理允许来自局域网的连接。
+- 直接连接 Engine Unix socket 的客户端不经过 Windows named pipe，不会被注入：包括受管发行版内的 `/var/run/docker.sock`，以及通过 WSL 集成连接的 `/mnt/wsl/rusker/docker.sock`。这类客户端需要在各自环境中设置代理环境变量，或使用对应的 Docker 客户端配置。
+
+#### DooD（容器内使用 Docker）
+
+经 Windows 入口创建、并挂载 `/var/run/docker.sock`（或 `/run/docker.sock`）的容器，挂载源会被改为 Rusker 的中继 socket `/run/rusker/docker-proxy.sock`，`docker inspect` 中看到的挂载源即为该路径。容器内的 Docker 客户端通过它创建的子容器同样会被注入容器代理，嵌套多层时依然生效。
+
+```
+容器内 Docker 客户端 → /run/rusker/docker-proxy.sock（常驻转发进程）
+                     → /run/rusker/docker-proxy-backend.sock（会话中继）
+                     → Windows 转发层（注入容器代理）→ dockerd
+```
+
+- 常驻转发进程在 dockerd 启动前由 supervisor 拉起，生命周期与发行版相同。Rusker 会话中继重启时，已运行容器中挂载的 socket 不变，无需重建容器。
+- 未开启容器代理时同样会改挂载，之后再开启代理，这些容器创建的子容器也能生效。
+- 上一条提到的直连 Unix socket 的客户端（例如在受管发行版内执行 `docker run -v /var/run/docker.sock:...`）不会被改挂载，其中创建的子容器也不会被注入。如需注入，可显式挂载 `-v /run/rusker/docker-proxy.sock:/var/run/docker.sock`（该容器本身仍不会被注入）。
 
 ## 外部 Engine：手动应用
 
