@@ -56,7 +56,11 @@ WSL 直连问题的修复方向（未实施）：dockerd 改为只监听私有�
 难点：
 
 - **丢失域名**：connect 时 DNS 已解析完，上游只收到 IP，基于域名的分流规则失效；补救需嗅探 SNI/Host 或 fake-ip。
-- **UDP/QUIC**：HTTP CONNECT 只转 TCP，需 `cgroup/sendmsg4` 拦截 UDP 443 迫使回退 TCP。
+- **UDP/QUIC**：拦截本身可行：UDP `connect()` 同样触发 `connect4/6`，未连接套接字的每个数据报触发 `sendmsg4/6`，`recvmsg4/6` 负责把回包来源还原为原始目标（Cilium socket-LB 即如此）。难点在拦截之后：
+  - 同一 UDP 套接字可发往多个目标，中继仅凭来源无法区分原始目标，需为每个目标分配中继端口或封装原始目标；
+  - 回包方向需维护反向映射，且 UDP 无连接关闭，只能靠超时回收；
+  - 上游协议：HTTP CONNECT 只承载 TCP，需 SOCKS5 UDP ASSOCIATE（或少见的 CONNECT-UDP / RFC 9298），VM→Windows 的多路复用通道也要增加数据报帧。
+  - 因此初期取舍为在 `sendmsg4/6` 中拦截 UDP 443，迫使 QUIC 回退 TCP。
 - **构建发布**：helper 当前零依赖静态 musl；引入 `aya`（BPF 侧需 nightly + `bpf-linker`）或 libbpf 预编译 `.o`，构建明显变重。
 - **兜底**：挂载点、map 生命周期、helper 重启后的状态恢复；加载失败必须回退到环境变量注入，不能断网。
 - **cgroup 与容器的对应**：需从 Docker events 拿容器 ID 并定位 `docker-<id>.scope`，不同 cgroup driver 路径不同。
@@ -133,7 +137,7 @@ tun2socks（VM 内，MIT）→ Engine relay 127.0.0.1:23128
 |---|---|---|
 | 容器识别 | 来源 IP（随 events 同步） | cgroup（最准） |
 | TCP | ✅ | ✅ |
-| UDP / DNS | ✅ 可进 TUN（上游需 SOCKS5 UDP，否则直连或拦截） | 需另写 sendmsg4，复杂 |
+| UDP / DNS | ✅ 可进 TUN，tun2socks 已实现 UDP 会话与 SOCKS5 UDP（上游需支持，否则直连或拦截） | 可拦截（sendmsg/recvmsg 钩子），但 UDP 会话状态与转发需自行实现；上游同样需 SOCKS5 UDP |
 | 只影响新连接 | conntrack 实现 | 天然 |
 | `--network host` 容器 | ❌ 无法按 IP 区分 | ✅ |
 | 成本 | 中：iptables/ipset/ip rule + 现成 tun2socks | 高：BPF 工具链、加载与兜底 |
