@@ -1,3 +1,6 @@
+## v0.2.5 / 2026-12-17
+- feat: 受管 Engine 为所有新容器自动注入容器代理，覆盖 Docker CLI、Compose 与 GitLab Runner 创建的容器
+
 ## v0.2.4 / 2026-12-16
 - feat: 容器导入支持 /var/run/docker.sock（DooD）挂载
 - feat: 更新检查改为无限流直读清单并支持镜像回退

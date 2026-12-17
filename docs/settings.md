@@ -97,6 +97,16 @@ dockerd（rusker 发行版）
 - 上游或目标不可达时，dockerd 收到 `502 Bad Gateway`（拉取报错中可见）；转发进程异常退出时，设置页显示警告并自动重启。
 - 该转发只用于 Engine 自身的出站请求（拉取、推送、登录、构建时拉取基础镜像）。容器内的代理环境变量（“容器代理”）仍原样注入，容器内的 `127.0.0.1` 指容器自身。
 
+### 容器代理
+
+受管 Engine 的 Windows 入口 `npipe:////./pipe/rusker_engine` 会在转发 `POST /containers/create` 时，把当前“容器代理”合并进新容器的 `Env`：`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式都会补齐。该处理发生在 Engine API 转发层，因此适用于所有经此入口创建容器的客户端，包括 Rusker、Docker CLI、Docker Compose、GitLab Runner 以及 GitLab Runner 自动创建的 `docker:27-cli`、服务容器和作业容器。
+
+- 每个容器创建请求都会重新解析代理设置：“系统代理”会读取当前 Windows 系统代理，“与 Engine 代理相同”会跟随当前 Engine 代理；修改后无需重启 Engine。
+- 容器创建请求里已经显式设置的变量优先。例如请求设置 `HTTP_PROXY=http://custom:8080` 或 `NO_PROXY=internal` 时，Rusker 保留该值，只补齐其余代理变量。
+- 只修改新容器；已有容器需要重新创建。
+- Rusker 仍会把代理写入 Docker CLI 的 `config.json`（`proxies.default`），供 `docker run`、Docker CLI 的构建参数以及非受管环境使用。
+- 通过 WSL 集成直接连接 `/mnt/wsl/rusker/docker.sock` 的客户端不经过 Windows named pipe；这类客户端需要在各自环境中设置代理环境变量，或使用对应的 Docker 客户端配置。
+
 ## 外部 Engine：手动应用
 
 Linux、macOS，或 Windows 上设置了 `DOCKER_HOST` 时，Engine 不由 Rusker 管理，Rusker 不会修改系统 daemon 配置或重启服务，导出的片段也是填写的原始地址（不经上述转发）；该 Engine 运行在 VM 中时，地址需要从 VM 内可达。此时需要手动完成：

@@ -32,6 +32,7 @@ use tokio::{
 };
 
 use super::{
+    container_proxy::ContainerProxyState,
     data_disk,
     engine_proxy::{self, EngineProxyState},
     lan_forward::LanForwardStatus,
@@ -116,6 +117,16 @@ echo "[rusker] supervisor started $(date -Is)"
 (
 __MOUNT_DATA_DISK__
 ) || { echo "[rusker] Docker 数据磁盘未就绪"; exit 1; }
+# DOOD socket front, started before dockerd restores containers that mount
+# it. It exits at once if a forwarder from an earlier start still owns the
+# socket, and otherwise lives as long as the distribution so the socket inode
+# seen by running containers never changes. `$2` is the installed helper.
+VM_PROXY=${2:-}
+if [ -n "$VM_PROXY" ] && [ -x "$VM_PROXY" ]; then
+    "$VM_PROXY" --docker-forward "__DOCKER_SOCKET_PROXY_PATH__" "__DOCKER_SOCKET_BACKEND_PATH__" </dev/null &
+else
+    echo "[rusker] Docker socket forwarder unavailable"
+fi
 pid=$(cat /var/run/docker.pid 2>/dev/null || true)
 if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -qx dockerd "/proc/$pid/comm" 2>/dev/null; then
     echo "[rusker] attaching to running dockerd $pid"
@@ -332,6 +343,9 @@ pub struct WslHost {
     /// Proxy settings served by the Engine proxy relay (see
     /// `engine_proxy`); dockerd itself always points at the relay.
     engine_proxy: Arc<EngineProxyState>,
+    /// Proxy environment variables injected into new containers created
+    /// through the managed Docker API.
+    container_proxy: Arc<ContainerProxyState>,
     /// Desired network keys ([`ENGINE_NETWORK_KEYS`]) of `daemon.json`.
     engine_network: Arc<Mutex<Map<String, Value>>>,
     saver: Arc<ResourceSaver>,
@@ -368,6 +382,7 @@ impl WslHost {
             session: Arc::default(),
             proxy: Arc::default(),
             engine_proxy: Arc::default(),
+            container_proxy: Arc::default(),
             engine_network: Arc::default(),
             saver: Arc::new(ResourceSaver::with_notifier(status_changed.clone())),
             lan_forward: Arc::new(LanForwardStatus::with_notifier(status_changed.clone())),
@@ -684,6 +699,18 @@ impl WslHost {
     /// NAT mode). Takes effect immediately, without a dockerd restart.
     pub fn set_engine_proxy(&self, settings: &DockerProxySettings) {
         self.engine_proxy.configure(settings);
+        self.container_proxy.configure_engine(settings);
+    }
+
+    /// Takes effect for the next container creation through the managed
+    /// Windows Docker API endpoint, without restarting the Engine.
+    pub fn set_container_proxy(&self, settings: &DockerProxySettings) {
+        self.container_proxy.configure_container(settings);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn container_proxy_state(&self) -> Arc<ContainerProxyState> {
+        self.container_proxy.clone()
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -1328,6 +1355,18 @@ impl WslHost {
                 )
                 .await;
             }
+            // The supervisor starts the DOOD socket forwarder from this
+            // helper; without it dockerd still starts, DOOD just loses the
+            // container proxy.
+            #[cfg(windows)]
+            let vm_proxy = engine_proxy::install_vm_proxy()
+                .await
+                .unwrap_or_else(|error| {
+                    crate::diagnostics::log_error("runtime_host.docker_socket_forwarder", &error);
+                    ""
+                });
+            #[cfg(not(windows))]
+            let vm_proxy = "";
             let mut command = managed_command("root");
             command
                 .arg("/bin/sh")
@@ -1335,6 +1374,7 @@ impl WslHost {
                 .arg(rendered_supervisor_script())
                 .arg("rusker-supervisor")
                 .arg(&wwid)
+                .arg(vm_proxy)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -1920,11 +1960,20 @@ async fn image_version() -> Option<String> {
     .map(|output| decode(&output.stdout).trim().to_string())
 }
 
-/// The supervisor with the data disk mount script and engine proxy URL inlined; `$1` is the WWID.
+/// The supervisor with the data disk mount script, engine proxy URL and DOOD
+/// socket paths inlined; `$1` is the WWID, `$2` the installed VM helper.
 fn rendered_supervisor_script() -> String {
     SUPERVISOR_SCRIPT
         .replace("__MOUNT_DATA_DISK__", data_disk::MOUNT_SCRIPT)
         .replace("__ENGINE_PROXY_URL__", engine_proxy::ENGINE_PROXY_URL)
+        .replace(
+            "__DOCKER_SOCKET_PROXY_PATH__",
+            super::DOCKER_SOCKET_PROXY_PATH,
+        )
+        .replace(
+            "__DOCKER_SOCKET_BACKEND_PATH__",
+            super::DOCKER_SOCKET_BACKEND_PATH,
+        )
 }
 
 fn prepare_empty_directory(path: &Path) -> Result<(), RuntimeHostError> {
@@ -2296,6 +2345,10 @@ mod tests {
         let rendered = rendered_supervisor_script();
         assert!(!rendered.contains("__MOUNT_DATA_DISK__"));
         assert!(!rendered.contains("__ENGINE_PROXY_URL__"));
+        assert!(!rendered.contains("__DOCKER_SOCKET_"));
+        let forwarder = rendered.find("--docker-forward").expect("forwarder");
+        assert!(forwarder < rendered.find("exec /usr/bin/dockerd").unwrap());
+        assert!(forwarder < rendered.find("attaching to running dockerd").unwrap());
         let mount = rendered.find("mount --bind").expect("mount");
         let dockerd = rendered.find("exec /usr/bin/dockerd").expect("dockerd");
         assert!(mount < dockerd);

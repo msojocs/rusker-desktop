@@ -13,12 +13,15 @@
 //! - Windows -> VM: `DATA`, `EOF` (half-close towards the client), `CLOSE`,
 //!   `CREDIT` (one per consumed outbound `DATA` frame).
 //!
-//! Both HTTP proxy mode and `--docker-api` mode use a bounded `WINDOW`-frame
-//! credit window in each direction and dedicated per-connection reader/writer
-//! threads, so a slow socket never blocks the shared frame dispatcher. Exits
-//! when stdin closes, i.e. when the backend goes away.
+//! HTTP proxy mode, `--docker-api` mode, and `--docker-listen <socket>` mode
+//! use a bounded `WINDOW`-frame credit window in each direction and dedicated
+//! per-connection reader/writer threads, so a slow socket never blocks the
+//! shared frame dispatcher. Exits when stdin closes, i.e. when the backend goes
+//! away.
 
 mod docker_api;
+mod docker_forward;
+mod docker_listen;
 
 use std::{
     collections::HashMap,
@@ -310,6 +313,32 @@ fn main() {
                 eprintln!("Docker API relay: {error}");
                 process::exit(1);
             }
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--docker-listen") {
+        let socket = std::env::args()
+            .nth(2)
+            .unwrap_or_else(|| "/run/rusker/docker-proxy-backend.sock".into());
+        if let Err(error) = docker_listen::run(io::stdin().lock(), &socket) {
+            if error.kind() != io::ErrorKind::UnexpectedEof {
+                eprintln!("Docker socket proxy: {error}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--docker-forward") {
+        let mut args = std::env::args().skip(2);
+        let socket = args
+            .next()
+            .unwrap_or_else(|| "/run/rusker/docker-proxy.sock".into());
+        let backend = args
+            .next()
+            .unwrap_or_else(|| "/run/rusker/docker-proxy-backend.sock".into());
+        if let Err(error) = docker_forward::run(&socket, &backend) {
+            eprintln!("Docker socket forwarder: {error}");
+            process::exit(1);
         }
         return;
     }

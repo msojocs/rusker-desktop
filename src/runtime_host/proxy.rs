@@ -4,81 +4,27 @@
 //! One persistent multiplexed helper session serves all pipe clients. No TCP
 //! listener, per-client WSL command, or dependency on WSL networking mode.
 
-use std::{io, process::Stdio, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use tokio::{
     io::{AsyncWriteExt, ReadHalf},
     net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
-    sync::{Mutex, RwLock},
+    sync::RwLock,
 };
 
 use super::{
-    docker_api_transport::{Session, Stream},
-    engine_proxy::install_vm_proxy,
+    container_proxy::ContainerProxyState,
+    docker_api_client::Transport,
+    docker_api_transport::Stream,
     path_translation::forward_requests,
-    wsl::{managed_command, WslHost, MANAGED_PIPE},
+    wsl::{WslHost, MANAGED_PIPE},
 };
-
-#[derive(Default)]
-struct Transport(Mutex<Option<Session>>);
-
-impl Transport {
-    async fn connect(&self, host: &Arc<WslHost>) -> io::Result<Stream> {
-        let session = {
-            let _span = crate::diagnostics::PerfSpan::new("docker_api.session_connect");
-            let mut current = self.0.lock().await;
-            if current.as_ref().is_some_and(Session::is_closed) {
-                *current = None;
-            }
-            if current.is_none() {
-                let path = install_vm_proxy().await.map_err(io::Error::other)?;
-                let mut command = managed_command("root");
-                command
-                    .arg(path)
-                    .arg("--docker-api")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                let mut child = command.spawn()?;
-                let stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| io::Error::other("helper stdin missing"))?;
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| io::Error::other("helper stdout missing"))?;
-                let session = Session::start(stdout, stdin).await?;
-                let monitor = session.clone();
-                let host = host.clone();
-                tokio::spawn(async move {
-                    let mut check = tokio::time::interval(Duration::from_secs(1));
-                    loop {
-                        tokio::select! {
-                            _ = child.wait() => break,
-                            _ = monitor.closed() => break,
-                            _ = check.tick() => { if !host.session_running() { break; } }
-                        }
-                    }
-                    monitor.close();
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                });
-                *current = Some(session);
-            }
-            current.as_ref().unwrap().clone()
-        };
-        // Failure invalidates this session via its dispatcher. Never replay an
-        // OPEN/request on a new session: the next pipe client reconnects.
-        session.open().await
-    }
-}
 
 /// Accepts pipe clients until the runtime shuts down. Failure to create the
 /// first instance (for example another Rusker instance already owns the pipe)
 /// is reported through the host's proxy status instead of silently retrying
 /// forever.
-pub(super) async fn serve(host: Arc<WslHost>, lock: Arc<RwLock<()>>) {
+pub(super) async fn serve(host: Arc<WslHost>, lock: Arc<RwLock<()>>, transport: Arc<Transport>) {
     let status = host.proxy_status();
     let mut server = match create(true) {
         Ok(server) => server,
@@ -95,7 +41,6 @@ pub(super) async fn serve(host: Arc<WslHost>, lock: Arc<RwLock<()>>) {
         }
     };
     status.clear();
-    let transport = Arc::new(Transport::default());
     loop {
         if server.connect().await.is_err() {
             // A client that connected and vanished before we accepted it; drop
@@ -177,7 +122,7 @@ async fn relay(
     let (pipe_read, mut pipe_write) = tokio::io::split(pipe);
 
     let downstream = tokio::io::copy(&mut stdout, &mut pipe_write);
-    let upstream = forward_until_eof(pipe_read, stdin);
+    let upstream = forward_until_eof(pipe_read, stdin, host.container_proxy_state());
     // The connection ends when the daemon side ends (or a write to the pipe
     // fails because the client went away). Client EOF only half-closes.
     tokio::select! {
@@ -195,7 +140,7 @@ async fn relay(
 /// lock suffices, so read-only host probes never stall Docker API traffic.
 /// Only resuming Resource Saver or recovering a lost engine upgrades to the
 /// exclusive write lock (re-checking state after acquiring it).
-async fn wake(host: &WslHost, lock: &RwLock<()>) -> io::Result<()> {
+pub(super) async fn wake(host: &WslHost, lock: &RwLock<()>) -> io::Result<()> {
     {
         let _span = crate::diagnostics::PerfSpan::new("docker_api.wake_lock");
         let _read = lock.read().await;
@@ -235,10 +180,11 @@ async fn wake(host: &WslHost, lock: &RwLock<()>) -> io::Result<()> {
 async fn forward_until_eof(
     pipe_read: ReadHalf<NamedPipeServer>,
     mut stdin: tokio::io::WriteHalf<Stream>,
+    container_proxy: Arc<ContainerProxyState>,
 ) -> io::Result<()> {
     // Ok(0) is CloseWrite or disconnect. EOF half-closes only the helper's
     // Unix socket write side; output from exec/attach must still drain.
-    forward_requests(pipe_read, &mut stdin).await?;
+    forward_requests(pipe_read, &mut stdin, || container_proxy.env()).await?;
     stdin.shutdown().await?;
     std::future::pending::<io::Result<()>>().await
 }
@@ -250,6 +196,10 @@ mod transport_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_host::{
+        docker_api_transport::Session, engine_proxy::install_vm_proxy, wsl::managed_command,
+    };
+    use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
     #[tokio::test]

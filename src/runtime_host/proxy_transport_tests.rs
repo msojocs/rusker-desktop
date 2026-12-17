@@ -2,6 +2,8 @@
 //! -> isolated Unix socket probe. Does not touch the managed engine or public
 //! pipe. Needs Python 3 in the explicitly selected test distribution.
 use super::*;
+use crate::runtime_host::docker_api_transport::Session;
+use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::windows::named_pipe::ClientOptions,
@@ -97,7 +99,7 @@ async fn isolated_wsl_named_pipe_round_trips() {
             let (pipe_read, mut pipe_write) = tokio::io::split(server);
             tokio::select! {
                 result = tokio::io::copy(&mut output, &mut pipe_write) => { result.unwrap(); }
-                result = super::super::path_translation::forward_requests(pipe_read, &mut input) => { result.unwrap(); }
+                result = super::super::path_translation::forward_requests(pipe_read, &mut input, Vec::new) => { result.unwrap(); }
             }
         });
         let start = std::time::Instant::now();

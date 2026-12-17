@@ -1,4 +1,9 @@
+mod container_proxy;
 mod data_disk;
+#[cfg(windows)]
+mod docker_api_client;
+#[cfg(windows)]
+mod docker_socket_proxy;
 #[cfg(any(windows, test))]
 mod docker_api_transport;
 mod engine_proxy;
@@ -8,6 +13,13 @@ mod lan_forward;
 mod mux_frame;
 mod path_translation;
 pub(crate) use path_translation::to_wsl_path;
+/// Docker socket that DOOD containers get instead of `/var/run/docker.sock`.
+/// Owned by the long-lived `--docker-forward` process the supervisor starts
+/// before dockerd, so its inode stays stable for running containers.
+pub(crate) const DOCKER_SOCKET_PROXY_PATH: &str = "/run/rusker/docker-proxy.sock";
+/// Backend of [`DOCKER_SOCKET_PROXY_PATH`], owned by the per-session
+/// `--docker-listen` relay that feeds requests through the Windows rewriter.
+pub(crate) const DOCKER_SOCKET_BACKEND_PATH: &str = "/run/rusker/docker-proxy-backend.sock";
 #[cfg(windows)]
 mod proxy;
 mod wsl;
@@ -84,7 +96,17 @@ impl RuntimeHostService {
         let operation_lock = Arc::new(RwLock::new(()));
         #[cfg(windows)]
         {
-            runtime.spawn(proxy::serve(host.clone(), operation_lock.clone()));
+            let docker_api = Arc::new(docker_api_client::Transport::default());
+            runtime.spawn(proxy::serve(
+                host.clone(),
+                operation_lock.clone(),
+                docker_api.clone(),
+            ));
+            runtime.spawn(docker_socket_proxy::serve(
+                host.clone(),
+                operation_lock.clone(),
+                docker_api,
+            ));
             runtime.spawn(resource_saver_monitor(host.clone(), operation_lock.clone()));
             runtime.spawn(lan_forward::serve(host.clone()));
             runtime.spawn(engine_proxy::serve(host.clone()));
@@ -184,6 +206,12 @@ impl RuntimeHostService {
     /// start, without touching a running engine. Call before `startup`.
     pub fn set_engine_proxy(&self, settings: &DockerProxySettings) {
         self.host.set_engine_proxy(settings);
+    }
+
+    /// Sets the proxy injected into containers created through the managed
+    /// Docker API. Takes effect for the next container creation.
+    pub fn set_container_proxy(&self, settings: &DockerProxySettings) {
+        self.host.set_container_proxy(settings);
     }
 
     /// Like [`Self::set_engine_proxy`], for the network settings.

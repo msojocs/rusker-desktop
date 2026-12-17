@@ -411,6 +411,7 @@ impl RuskerApp {
             Some(runtime) => match RuntimeHostService::with_runtime(runtime.clone()) {
                 Ok(host) => {
                     host.set_engine_proxy(&settings.docker_proxy);
+                    host.set_container_proxy(&settings.container_proxy);
                     host.set_engine_network(&settings.network);
                     host.set_host_networking(settings.network.host_networking);
                     host.set_resource_saver(&settings.resource_saver);

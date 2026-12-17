@@ -178,7 +178,7 @@ mod session {
     /// error or protocol violation), and `false` when stopped via `stop`.
     /// Frame reads run on a dedicated task that is only cancelled on permanent
     /// session teardown, avoiding partial-frame loss from `select!` ticks.
-    pub(super) async fn run_session<R, W, F, Fut>(
+    pub(in crate::runtime_host) async fn run_session<R, W, F, Fut>(
         mut reader: R,
         mut writer: W,
         mut stop: watch::Receiver<bool>,
@@ -428,6 +428,8 @@ mod session {
 
 #[cfg(windows)]
 pub(super) use relay::{install_vm_proxy, serve};
+#[cfg(windows)]
+pub(super) use session::run_session;
 
 #[cfg(windows)]
 mod relay {

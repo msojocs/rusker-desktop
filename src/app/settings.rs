@@ -877,6 +877,7 @@ impl RuskerApp {
         if let Some(host) = &self.runtime_host {
             host.set_resource_saver(&candidate.resource_saver);
             host.set_host_networking(candidate.network.host_networking);
+            host.set_container_proxy(&candidate.container_proxy);
             host.set_data_location(disk_location_setting(&candidate));
         }
         self.settings = candidate.clone();
@@ -2237,7 +2238,7 @@ pub(super) fn follows_other_proxy(mode: ProxyMode) -> bool {
 
 /// Writes the container proxy into the Docker CLI's `config.json`
 /// (`proxies.default`), so `docker run` / `docker build` pass it on.
-/// Containers created from Rusker get the variables directly.
+/// The managed Engine API endpoint also injects the variables directly.
 pub(super) fn sync_container_proxy(settings: &AppSettings) -> Result<(), String> {
     let path = docker_client_config_path().ok_or_else(|| t!("app.error.client_config_dir"))?;
     apply_client_proxy(&path, &settings.container_proxy_resolved())
