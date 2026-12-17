@@ -13,8 +13,9 @@ use gpui_kit::{
     canvas, component::ActiveTheme as _, div, fill, point, px, rgb, size, App, AppContext as _,
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable as _, Font, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    Keystroke, MouseButton, ParentElement as _, Pixels, Point, Render, ScrollDelta, SharedString,
-    Styled as _, TextAlign, TextRun, UTF16Selection, Window,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, Render, ScrollDelta, SharedString, Styled as _, TextAlign, TextRun,
+    UTF16Selection, Window,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -74,6 +75,11 @@ pub struct TerminalView {
     search_matches: Vec<Range<usize>>,
     search_active: Option<usize>,
     cursor_bounds: Option<Bounds<Pixels>>,
+    grid_origin: Option<Point<Pixels>>,
+    cell_width: Pixels,
+    selection_anchor: Option<(usize, usize)>,
+    selection_focus: Option<(usize, usize)>,
+    selecting: bool,
 }
 
 impl TerminalView {
@@ -99,6 +105,11 @@ impl TerminalView {
             search_matches: Vec::new(),
             search_active: None,
             cursor_bounds: None,
+            grid_origin: None,
+            cell_width: px(8.),
+            selection_anchor: None,
+            selection_focus: None,
+            selecting: false,
         }
     }
 
@@ -139,6 +150,77 @@ impl TerminalView {
 
     pub fn contents(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.selection_focus = None;
+        self.selecting = false;
+    }
+
+    fn selection_range(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.selection_anchor?;
+        let focus = self.selection_focus?;
+        Some(if anchor <= focus {
+            (anchor, focus)
+        } else {
+            (focus, anchor)
+        })
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_range()?;
+        let text = extract_selection(self.parser.screen(), start, end);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn copy_selection(&mut self, clear: bool, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if clear {
+            self.clear_selection();
+            cx.notify();
+        }
+        true
+    }
+
+    fn point_to_cell(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
+        let origin = self.grid_origin?;
+        let width = f32::from(self.cell_width);
+        if width <= 0. {
+            return None;
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let rows = usize::from(rows.get());
+        let cols = usize::from(cols.get());
+        let rel_x = f32::from(position.x - origin.x);
+        let rel_y = f32::from(position.y - origin.y);
+        let col = ((rel_x / width).floor() as isize).clamp(0, cols.saturating_sub(1) as isize)
+            as usize;
+        let row = ((rel_y / LINE_HEIGHT).floor() as isize)
+            .clamp(0, rows.saturating_sub(1) as isize) as usize;
+        let abs_row = screen.scrollback_len() - screen.scrollback() + row;
+        Some((abs_row, col))
+    }
+
+    fn select_word_at(&mut self, cell: (usize, usize)) {
+        if let Some((start_col, end_col)) = word_bounds_at(self.parser.screen(), cell.0, cell.1) {
+            self.selection_anchor = Some((cell.0, start_col));
+            self.selection_focus = Some((cell.0, end_col));
+            self.selecting = false;
+        }
+    }
+
+    fn select_row_at(&mut self, abs_row: usize) {
+        let cols = usize::from(self.parser.screen().size().1.get());
+        if cols > 0 {
+            self.selection_anchor = Some((abs_row, 0));
+            self.selection_focus = Some((abs_row, cols - 1));
+            self.selecting = false;
+        }
     }
 
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -240,6 +322,7 @@ impl TerminalView {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         // Clear the viewport without resetting terminal modes or cursor position.
         self.parser.process(b"\x1b[2J\x1b[3J");
+        self.clear_selection();
         self.refresh_search();
         cx.notify();
     }
@@ -254,6 +337,7 @@ impl TerminalView {
             self.error = Some(t!("ui.terminal_input_not_sent", error = error).into_owned());
         } else {
             self.error = None;
+            self.clear_selection();
             self.parser.screen_mut().set_scrollback(0);
         }
         cx.notify();
@@ -274,6 +358,27 @@ impl TerminalView {
         let key = &event.keystroke;
         if key.modifiers.control && key.key == "f" {
             self.toggle_search(window, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        let copy_explicit = (key.modifiers.control && key.modifiers.shift && key.key == "c")
+            || (key.modifiers.platform && key.key == "c")
+            || (key.modifiers.control && key.key == "insert");
+        if copy_explicit {
+            self.copy_selection(false, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
+        // Smart Ctrl+C: copy when text is selected, otherwise send SIGINT (\x03).
+        if key.modifiers.control
+            && !key.modifiers.shift
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+            && key.key == "c"
+            && self.copy_selection(true, cx)
+        {
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -305,6 +410,7 @@ impl TerminalView {
         let cols = NonZeroU16::new(cols.max(1)).unwrap();
         if self.parser.screen().size() != (rows, cols) {
             self.parser.set_size(rows, cols);
+            self.clear_selection();
             self.refresh_search();
             if self.search_input.is_some() {
                 self.reveal_search_match();
@@ -332,12 +438,57 @@ impl Render for TerminalView {
             .flex()
             .flex_col()
             .bg(background)
+            .cursor_text()
             .track_focus(&self.focus)
             .key_context("ContainerTerminal")
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.focus(window, cx)),
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.focus(window, cx);
+                    if let Some(cell) = this.point_to_cell(event.position) {
+                        if event.click_count >= 3 {
+                            this.select_row_at(cell.0);
+                        } else if event.click_count == 2 {
+                            this.select_word_at(cell);
+                        } else {
+                            this.selection_anchor = Some(cell);
+                            this.selection_focus = None;
+                            this.selecting = true;
+                        }
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if !this.selecting {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.selecting = false;
+                    return;
+                }
+                if let Some(cell) = this.point_to_cell(event.position) {
+                    if this.selection_focus != Some(cell) {
+                        this.selection_focus = Some(cell);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.selecting = false;
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.focus(window, cx);
+                    if this.copy_selection(true, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
             )
             .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
                 let delta = match event.delta {
@@ -407,8 +558,12 @@ impl Render for TerminalView {
                         let composition = terminal.composition.clone();
                         let search_matches = terminal.search_matches.clone();
                         let search_active = terminal.search_active;
+                        let selection = terminal.selection_range();
+                        let selection_color = cx.theme().selection;
                         let (rows, cols) = screen.size();
                         for row in 0..rows.get() {
+                            let abs_row =
+                                screen.scrollback_len() - screen.scrollback() + usize::from(row);
                             for col in 0..cols.get() {
                                 let Some(cell) = screen.cell(row, col) else {
                                     continue;
@@ -424,11 +579,8 @@ impl Render for TerminalView {
                                 if cell.inverse() {
                                     std::mem::swap(&mut fg, &mut bg);
                                 }
-                                let position_index = (screen.scrollback_len()
-                                    - screen.scrollback()
-                                    + usize::from(row))
-                                    * usize::from(cols.get())
-                                    + usize::from(col);
+                                let position_index =
+                                    abs_row * usize::from(cols.get()) + usize::from(col);
                                 let search_match = search_matches
                                     .partition_point(|range| range.end <= position_index);
                                 if search_matches
@@ -447,6 +599,12 @@ impl Render for TerminalView {
                                         cx.theme().accent_foreground
                                     };
                                 }
+                                let selected = selection.is_some_and(|(start, end)| {
+                                    let col_idx = usize::from(col);
+                                    let cell_end_col =
+                                        col_idx + usize::from(cell.is_wide());
+                                    (abs_row, cell_end_col) >= start && (abs_row, col_idx) <= end
+                                });
                                 let caret = focused
                                     && screen.scrollback() == 0
                                     && !screen.hide_cursor()
@@ -458,6 +616,12 @@ impl Render for TerminalView {
                                     window.paint_quad(fill(
                                         Bounds::new(position, size(cell_width, px(LINE_HEIGHT))),
                                         bg,
+                                    ));
+                                }
+                                if selected {
+                                    window.paint_quad(fill(
+                                        Bounds::new(position, size(cell_width, px(LINE_HEIGHT))),
+                                        selection_color,
                                     ));
                                 }
                                 if cell.has_contents() {
@@ -524,7 +688,9 @@ impl Render for TerminalView {
                             cx,
                         );
                         paint_entity.update(cx, |terminal, _| {
-                            terminal.cursor_bounds = Some(cursor_bounds)
+                            terminal.cursor_bounds = Some(cursor_bounds);
+                            terminal.grid_origin = Some(origin);
+                            terminal.cell_width = width;
                         });
                     },
                 )
@@ -681,9 +847,10 @@ impl Render for TerminalView {
                                     .icon(IconName::Copy)
                                     .tooltip(t!("ui.copy_output"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            this.contents(),
-                                        ))
+                                        let text = this
+                                            .selected_text()
+                                            .unwrap_or_else(|| this.contents());
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                                     })),
                             )
                             .child(
@@ -846,6 +1013,126 @@ fn find_terminal_matches(screen: &vt100::Screen, pattern: &regex::Regex) -> Vec<
         .filter(|matched| !matched.is_empty())
         .map(|matched| positions[matched.start()].start..positions[matched.end() - 1].end)
         .collect()
+}
+
+fn extract_selection(
+    screen: &vt100::Screen,
+    start: (usize, usize),
+    end: (usize, usize),
+) -> String {
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let mut screen = screen.clone();
+    let (rows, cols) = screen.size();
+    let rows = usize::from(rows.get());
+    let cols = usize::from(cols.get());
+    let history = screen.scrollback_len();
+    let total = history + rows;
+    if total == 0 || cols == 0 || start.0 >= total {
+        return String::new();
+    }
+    let end_row = end.0.min(total - 1);
+    let mut out = String::new();
+    for abs_row in start.0..=end_row {
+        let offset = history.saturating_sub(abs_row);
+        screen.set_scrollback(offset);
+        let viewport_start = history - offset;
+        let row = (abs_row - viewport_start) as u16;
+        let mut col_start = if abs_row == start.0 {
+            start.1.min(cols - 1)
+        } else {
+            0
+        };
+        if col_start > 0
+            && screen
+                .cell(row, col_start as u16)
+                .is_some_and(|cell| cell.is_wide_continuation())
+        {
+            col_start -= 1;
+        }
+        let col_end = if abs_row == end_row {
+            (end.1 + 1).min(cols)
+        } else {
+            cols
+        };
+        let row_limit = if screen.row_wrapped(row) {
+            col_end
+        } else {
+            (col_start..col_end)
+                .rfind(|col| {
+                    screen
+                        .cell(row, *col as u16)
+                        .is_some_and(|cell| cell.has_contents() || cell.is_wide_continuation())
+                })
+                .map_or(col_start, |col| col + 1)
+        };
+        for col in col_start..row_limit {
+            let Some(cell) = screen.cell(row, col as u16) else {
+                continue;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let contents = cell.contents();
+            out.push_str(if contents.is_empty() { " " } else { contents });
+        }
+        if abs_row < end_row && !screen.row_wrapped(row) {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn word_bounds_at(screen: &vt100::Screen, abs_row: usize, col: usize) -> Option<(usize, usize)> {
+    let mut screen = screen.clone();
+    let (rows, cols) = screen.size();
+    let rows = usize::from(rows.get());
+    let cols = usize::from(cols.get());
+    let history = screen.scrollback_len();
+    if cols == 0 || abs_row >= history + rows {
+        return None;
+    }
+    let offset = history.saturating_sub(abs_row);
+    screen.set_scrollback(offset);
+    let viewport_start = history - offset;
+    let row = (abs_row - viewport_start) as u16;
+    let mut col = col.min(cols - 1);
+    if col > 0
+        && screen
+            .cell(row, col as u16)
+            .is_some_and(|cell| cell.is_wide_continuation())
+    {
+        col -= 1;
+    }
+    let is_word = |index: usize| -> bool {
+        let Some(cell) = screen.cell(row, index as u16) else {
+            return false;
+        };
+        if cell.is_wide_continuation() {
+            return index > 0
+                && screen.cell(row, (index - 1) as u16).is_some_and(|prev| {
+                    let text = prev.contents();
+                    !text.is_empty() && !text.chars().all(char::is_whitespace)
+                });
+        }
+        let text = cell.contents();
+        !text.is_empty() && !text.chars().all(char::is_whitespace)
+    };
+    if !is_word(col) {
+        return None;
+    }
+    let mut start = col;
+    while start > 0 && is_word(start - 1) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end + 1 < cols && is_word(end + 1) {
+        end += 1;
+    }
+    Some((start, end))
 }
 
 fn key_sequence(key: &Keystroke, application: bool) -> Option<String> {
@@ -1063,5 +1350,41 @@ mod tests {
         assert_eq!(parser.screen().contents(), "new");
         parser.process(b"\x1b[?1049hfull screen\x1b[?1049l");
         assert_eq!(parser.screen().contents(), "new");
+    }
+
+    #[test]
+    fn selection_extracts_multiline_unicode_wraps_and_history() {
+        let mut parser = vt100::Parser::new(
+            NonZeroU16::new(3).unwrap(),
+            NonZeroU16::new(10).unwrap(),
+            10,
+        );
+        parser.process("first line\r\n你好 world\r\nabcdefghijkl".as_bytes());
+        // History has 1 row ("first line"), viewport has 3 rows ("你好 world", "abcdefghij", "kl").
+        assert_eq!(parser.screen().scrollback_len(), 1);
+        assert_eq!(
+            extract_selection(parser.screen(), (0, 6), (0, 9)),
+            "line"
+        );
+        // Reverse selection across history and wide characters (landing mid-wide-char).
+        assert_eq!(
+            extract_selection(parser.screen(), (1, 3), (1, 1)),
+            "你好"
+        );
+        assert_eq!(
+            extract_selection(parser.screen(), (0, 6), (1, 9)),
+            "line\n你好 world"
+        );
+        // Soft-wrapped line joins without inserting a newline.
+        assert_eq!(
+            extract_selection(parser.screen(), (2, 7), (3, 1)),
+            "hijkl"
+        );
+        // Live viewport scrollback offset is not mutated.
+        assert_eq!(parser.screen().scrollback(), 0);
+        // Double-click word selection respects wide chars and whitespace boundaries.
+        assert_eq!(word_bounds_at(parser.screen(), 1, 1), Some((0, 3)));
+        assert_eq!(word_bounds_at(parser.screen(), 1, 6), Some((5, 9)));
+        assert_eq!(word_bounds_at(parser.screen(), 1, 4), None);
     }
 }
