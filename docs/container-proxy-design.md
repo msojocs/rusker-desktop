@@ -150,9 +150,42 @@ tun2socks（VM 内，MIT）→ Engine relay 127.0.0.1:23128
 3. **组件与许可**：tun2socks 为 MIT，可随 helper 安装；sing-box 为 GPLv3，与本项目 Apache-2.0 一同分发需谨慎。实施前需确认 WSL 内核的 `CONFIG_TUN`、ipset、策略路由支持。
 4. **交互**：容器列表增加“走代理”开关；创建时可用 label `dev.rusker.proxy=on` 给默认值；DooD 子容器可沿用方案 1 的 label 继承。
 
-## 5. 建议路线
+## 5. 参考：Rancher Desktop 的做法
+
+Rancher Desktop（Windows）在 Preferences → WSL → Proxy 中提供代理设置（实验性，配置项 `experimental.virtualMachine.proxy.*`），采用**透明代理**，不向容器注入环境变量，相当于本文方案 3 作用于整个发行版、不区分容器：
+
+1. 在其 WSL 发行版内以服务方式运行 [moproxy](https://github.com/sorz/moproxy)（Rust 实现的透明 TCP → HTTP/SOCKS5 代理）；
+2. iptables 将出站 **TCP 80/443** REDIRECT 到 moproxy；
+3. moproxy 以 HTTP CONNECT 把每条连接交给用户配置的上游（地址、端口、可选认证）；
+4. 配置写入 `/etc/moproxy/proxy.ini`（后端 `writeProxySettings()`）；绕过列表支持 IP、CIDR、域名与通配符，默认包含 `0.0.0.0/8, 10/8, 127/8, 169.254/16, 172.16/12, 192.168/16, 224/4, 240/4`。
+
+已知限制（来自其 issue）：
+
+- 仅代理 80/443，其他端口与 UDP 不经过代理。
+- **DNS 不走代理**：连接前的解析发往 host-switch 的 DNS（`192.168.127.1`），实际使用 Windows 解析器；在“只有代理能出网”的环境中 Windows 无法解析外网域名，透明代理随之失效（[#11280](https://github.com/rancher-sandbox/rancher-desktop/issues/11280)）。
+- 不向 dockerd 传递代理设置；维护者提议为 dockerd、containerd、k3s 补充 `HTTP(S)_PROXY`。
+- 稳定性：启动时代理不生效需关闭再开启（[#6793](https://github.com/rancher-sandbox/rancher-desktop/issues/6793)）；`proxy.ini` 中 `[proxy]`、`[noproxy]` 缺失（[#8018](https://github.com/rancher-sandbox/rancher-desktop/issues/8018)）。
+- 未核实：规则挂在 `OUTPUT` 还是也挂在 `PREROUTING`，即容器转发流量是否一定被拦截；可在 `rdctl shell` 中执行 `iptables -t nat -S` 确认。
+
+与 Rusker 现状对比：
+
+| | Rancher Desktop | Rusker（v0.2.5） |
+|---|---|---|
+| 方式 | 透明代理（iptables + moproxy） | 注入环境变量；Engine 自身出站走 relay |
+| 不读环境变量的程序 | ✅（仅 80/443） | ❌ |
+| 其他端口、UDP | ❌ | 由程序决定（遵守代理变量的程序都会走） |
+| 按容器控制 | ❌ 整个发行版 | ❌（见方案 1、2） |
+| 上游为 `127.0.0.1` | 需从发行版可达 | Engine 侧可以（relay 在 Windows 侧发出）；容器侧暂不可 |
+| DNS | 本地解析，“仅代理出网”环境失效 | 本地解析；但走 HTTP 代理的程序发送 `CONNECT 域名`，由代理解析，不受影响 |
+| 分流规则 | moproxy noproxy 列表（支持域名） | Windows 侧 NO_PROXY 与上游 Clash 规则 |
+
+启示：其 DNS 问题正是 4 节注意事项 1 所述的陷阱。若 Rusker 实现透明代理（策略路由 + TUN 或 eBPF），必须同时处理 DNS（经代理解析、SNI 嗅探按域名 CONNECT，或 fake-ip），否则在“仅代理出网”环境中会同样失效。
+
+参考资料：[WSL Proxy 文档](https://docs.rancherdesktop.io/ui/preferences/wsl/proxy/)、[Non-GUI Settings](https://docs.rancherdesktop.io/references/non-gui-settings/)、[#4013](https://github.com/rancher-sandbox/rancher-desktop/issues/4013)、[#4603](https://github.com/rancher-sandbox/rancher-desktop/issues/4603)、[DeepWiki：WSL Backend](https://deepwiki.com/rancher-sandbox/rancher-desktop/4.2-wsl-backend-implementation)。
+
+## 6. 建议路线
 
 1. **方案 2（固定中继 + 运行时策略）**：解决运行中开关、`127.0.0.1` 不可达、代理变更需重建容器三个问题，保留域名。
-2. **目标三的策略路由 + TUN**：需要“不读环境变量的程序也强制走代理”时引入，中继、策略存储与 UI 可与方案 2 复用。先做最小原型：VM 内手动配置 ipset + 策略路由 + tun2socks，选一个容器动态开关，验证 TCP 连通与已有连接不中断。
+2. **目标三的策略路由 + TUN**：需要“不读环境变量的程序也强制走代理”时引入，中继、策略存储与 UI 可与方案 2 复用。先做最小原型：VM 内手动配置 ipset + 策略路由 + tun2socks，选一个容器动态开关，验证 TCP 连通与已有连接不中断；原型阶段即需覆盖 DNS（见第 5 节 Rancher Desktop 的教训）。
 3. **eBPF**：仅当需要支持 host 网络容器或按 cgroup 精确识别时，再替换引流层；加载失败回退到上一层。
 4. **按域名分流**：优先验证 Windows 侧 Clash TUN + fake-ip（零开发）；不可行再评估在 Rusker 内实现 fake-ip。
