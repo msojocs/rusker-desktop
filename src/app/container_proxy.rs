@@ -46,7 +46,7 @@ use super::{
     volumes::{dialog_error, dialog_footer},
     CalloutKind, Page, PointerCursor as _, RuskerApp,
 };
-use crate::ui::{button, confirmation_footer, muted, section_panel, stat_card};
+use crate::ui::{button, confirmation_footer, muted, outlined_panel, stat_card};
 
 const POLL: Duration = Duration::from_secs(1);
 
@@ -1041,7 +1041,7 @@ impl RuskerApp {
                     )),
             )
             .child(
-                section_panel(cx)
+                outlined_panel(cx)
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -1338,7 +1338,7 @@ impl RuskerApp {
             .flex_col()
             .gap_3()
             .child(
-                section_panel(cx)
+                outlined_panel(cx)
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -1470,7 +1470,7 @@ impl RuskerApp {
             .flex_col()
             .gap_3()
             .child(
-                section_panel(cx)
+                outlined_panel(cx)
                     .flex_1()
                     .min_h_0()
                     .flex()

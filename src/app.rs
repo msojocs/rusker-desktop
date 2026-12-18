@@ -54,7 +54,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ui::theme::change_theme;
-use crate::ui::{button, detail_row, empty_state, muted, section_panel, stat_card};
+use crate::ui::{button, detail_row, empty_state, muted, outlined_panel, section_panel, stat_card};
 
 mod compose_config;
 mod compose_detail;
@@ -1933,7 +1933,7 @@ impl RuskerApp {
                                 )),
                         )
                         .child(
-                            section_panel(cx)
+                            outlined_panel(cx)
                                 .p_5()
                                 .flex()
                                 .flex_col()

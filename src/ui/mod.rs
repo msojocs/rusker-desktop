@@ -79,7 +79,6 @@ pub fn stat_card(
         .rounded_lg()
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
         .flex()
         .flex_col()
         .gap_2()
@@ -135,11 +134,15 @@ pub fn empty_state(
 }
 
 pub fn section_panel(cx: &App) -> Div {
+    outlined_panel(cx).bg(cx.theme().secondary)
+}
+
+/// A bordered panel on the page background (no fill).
+pub fn outlined_panel(cx: &App) -> Div {
     div()
         .rounded_lg()
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
 }
 
 pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
