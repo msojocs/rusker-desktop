@@ -1677,7 +1677,7 @@ impl RuskerApp {
             .child(self.nav_item(Page::Images, AssetIcon::Layers2, cx))
             .child(self.nav_item(Page::Volumes, AssetIcon::Database, cx))
             .when(cfg!(windows), |this| {
-                this.child(self.nav_item(Page::ContainerProxy, AssetIcon::Link, cx))
+                this.child(self.nav_item(Page::ContainerProxy, AssetIcon::Waypoints, cx))
             })
             .child(separator)
             .child(self.nav_item(Page::Settings, IconName::Settings, cx))
