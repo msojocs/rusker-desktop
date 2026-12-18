@@ -347,6 +347,9 @@ engine.desktop.importing_progress:
 engine.desktop.id_detail:
   en: "%{id}: %{error}"
   zh-CN: "%{id}：%{error}"
+engine.desktop.named_detail:
+  en: "%{name} (%{id}): %{error}"
+  zh-CN: "%{name}（%{id}）：%{error}"
 engine.desktop.leftover_volume_cleanup_failed:
   en: "; failed to clean up the leftover volume %{target}: %{error}"
   zh-CN: "；残留卷 %{target} 清理失败：%{error}"
@@ -497,6 +500,18 @@ engine.desktop.resource_ownership:
 engine.desktop.leftover_network_cleanup_failed:
   en: "; failed to clean up the leftover network %{target}: %{error}"
   zh-CN: "；残留网络 %{target} 清理失败：%{error}"
+engine.desktop.leftover_image_cleanup_failed:
+  en: "; failed to clean up the copied image %{image}: %{error}"
+  zh-CN: "；复制的镜像 %{image} 清理失败：%{error}"
+engine.desktop.project_rolled_back:
+  en: "%{name}: rolled back because another service of Compose project %{project} failed"
+  zh-CN: "%{name}：已回滚，因为 Compose 项目 %{project} 中有其他服务导入失败"
+engine.desktop.project_rollback_failed:
+  en: "%{name}: could not be rolled back after Compose project %{project} failed and remains on the target: %{error}"
+  zh-CN: "%{name}：Compose 项目 %{project} 导入失败后未能回滚，仍留在目标中：%{error}"
+engine.desktop.project_skipped:
+  en: "%{id}: not imported because another service of Compose project %{project} failed"
+  zh-CN: "%{id}：未导入，因为 Compose 项目 %{project} 中有其他服务导入失败"
 engine.desktop.leftover_container_cleanup_failed:
   en: "failed to clean up container %{id}: %{error}"
   zh-CN: "清理容器 %{id} 失败：%{error}"

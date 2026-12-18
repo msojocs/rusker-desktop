@@ -22,7 +22,7 @@ use rusker_desktop::engine::{
     DesktopContainer, DesktopImportProgress, DesktopImportReport, DesktopImportSource,
 };
 
-use super::{await_engine, callout, CalloutKind, PointerCursor as _, RuskerApp};
+use super::{await_engine, callout, CalloutKind, Page, PointerCursor as _, RuskerApp};
 use crate::ui::{button, confirmation_footer, muted};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,6 +259,11 @@ impl RuskerApp {
                         this.desktop_import.scanned = true;
                     }
                     Err(error) => {
+                        // Drop the previous list so it is not mistaken for
+                        // the result of this scan.
+                        this.desktop_import.containers.clear();
+                        this.desktop_import.checked.clear();
+                        this.desktop_import.scanned = false;
                         this.open_desktop_import_error(
                             t!(
                                 "desktop_import.error.scan_failed",
@@ -286,14 +291,7 @@ impl RuskerApp {
         if ids.is_empty() {
             return;
         }
-        let names = self
-            .desktop_import
-            .containers
-            .iter()
-            .filter(|container| ids.contains(&container.id))
-            .map(|container| container.name.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let names = self.desktop_import_confirm_names(&ids);
         let source = self.desktop_import.source;
         let title = t!(
             "desktop_import.confirm.title",
@@ -325,6 +323,44 @@ impl RuskerApp {
                     false
                 })
         });
+    }
+
+    /// Selected entries for the confirmation: one line per Compose project
+    /// or standalone container, capped so a large batch stays readable.
+    fn desktop_import_confirm_names(&self, ids: &[String]) -> String {
+        let containers = &self.desktop_import.containers;
+        let lines: Vec<String> = desktop_import_groups(containers)
+            .into_iter()
+            .filter(|group| {
+                group
+                    .members
+                    .iter()
+                    .any(|&index| ids.contains(&containers[index].id))
+            })
+            .map(|group| match group.project {
+                Some(project) => t!(
+                    "desktop_import.confirm.group",
+                    project = project,
+                    count = group.members.len()
+                )
+                .into_owned(),
+                None => containers[group.members[0]].name.clone(),
+            })
+            .collect();
+        let mut text = lines
+            .iter()
+            .take(CONFIRM_NAME_LINES)
+            .map(|line| format!("· {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if lines.len() > CONFIRM_NAME_LINES {
+            text.push('\n');
+            text.push_str(&t!(
+                "desktop_import.confirm.more",
+                count = lines.len() - CONFIRM_NAME_LINES
+            ));
+        }
+        text
     }
 
     fn start_desktop_import(
@@ -437,6 +473,14 @@ impl RuskerApp {
             })
             .when_some(self.desktop_import.report.as_ref(), |this, report| {
                 this.child(muted(t!("desktop_import.report.hint"), cx))
+                    .when(!report.failures.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().warning)
+                                .child(t!("desktop_import.report.retry_hint").into_owned()),
+                        )
+                    })
                     .child(
                         div()
                             .id("desktop-import-results")
@@ -465,7 +509,7 @@ impl RuskerApp {
             let Some(this) = weak.upgrade() else {
                 return dialog;
             };
-            let (progress, running, indicator, title, result) = {
+            let (progress, running, indicator, title, result, any_imported) = {
                 let app = this.read(cx);
                 let title = if app.desktop_import.running {
                     t!(
@@ -489,6 +533,10 @@ impl RuskerApp {
                     app.loading_ring(px(20.), None),
                     title,
                     app.render_desktop_import_result(cx),
+                    app.desktop_import
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| !report.imported.is_empty()),
                 )
             };
             let total = progress.total;
@@ -499,6 +547,7 @@ impl RuskerApp {
                 completed as f32 / total as f32
             };
             let cancel = weak.clone();
+            let go_containers = weak.clone();
             dialog
                 .title(title)
                 .w(px(520.))
@@ -511,7 +560,20 @@ impl RuskerApp {
                         .is_none_or(|this| !this.read(cx).desktop_import.running)
                 })
                 .when(!running, |dialog| {
-                    dialog.child(result).footer(desktop_import_footer())
+                    let footer = desktop_import_footer().when(any_imported, |footer| {
+                        footer.child(
+                            button("desktop-import-go-containers")
+                                .outline()
+                                .label(t!("desktop_import.action.go_containers"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    _ = go_containers.update(cx, |this, cx| {
+                                        this.navigate(Page::Containers, cx);
+                                    });
+                                }),
+                        )
+                    });
+                    dialog.child(result).footer(footer)
                 })
                 .when(running, |dialog| {
                     dialog.child(
@@ -595,6 +657,7 @@ impl RuskerApp {
             .collect();
         let selection_state = desktop_selection_state(&eligible, &state.containers, &state.checked);
         let selection_disabled = eligible.is_empty() || state.running || state.scanning;
+        let busy = state.running || state.scanning;
         div()
             .flex()
             .flex_col()
@@ -602,9 +665,11 @@ impl RuskerApp {
             .child(div().flex().flex_wrap().items_center().gap_3()
                 .child(muted(t!("desktop_import.source_label"), cx))
                 .children([DesktopImportSource::DockerDesktop, DesktopImportSource::RancherDesktop].into_iter().enumerate().map(|(index, source)| {
+                    let selected = source == state.source;
                     button(("desktop-import-source", index))
-                        .outline()
-                        .label(if source == state.source { format!("✓ {}", source.label()) } else { source.label().into() })
+                        .when(selected, |this| this.primary())
+                        .when(!selected, |this| this.outline())
+                        .label(source.label())
                         .disabled(self.desktop_import_conflict())
                         .on_click(cx.listener(move |this, _, _, cx| this.select_desktop_source(source, cx)))
                 })))
@@ -613,8 +678,9 @@ impl RuskerApp {
                 .child(button("scan-desktop-containers")
                     .outline()
                     .icon(IconName::RefreshCw)
+                    .loading(state.scanning)
                     .label(if state.scanning {
-                        t!("desktop_import.action.scanning").into_owned()
+                        t!("desktop_import.progress.reading", source = state.source.label()).into_owned()
                     } else {
                         t!("desktop_import.action.scan", source = state.source.label()).into_owned()
                     })
@@ -627,10 +693,9 @@ impl RuskerApp {
                     .disabled(import_blocked)
                     .pointer(!import_blocked)
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_desktop_import(window, cx)))))
-            .when_some(unavailable, |this, reason| this.child(muted(reason, cx)))
-            .when(state.scanning, |this| this.child(div().flex().items_center().gap_2()
-                .child(self.loading_ring(px(16.), None))
-                .child(muted(t!("desktop_import.progress.reading", source = state.source.label()), cx))))
+            // While scanning or importing, the button and the progress dialog
+            // already say so; the generic "busy" reason would only repeat it.
+            .when_some(unavailable.filter(|_| !busy), |this, reason| this.child(muted(reason, cx)))
             .when(state.scanned && state.containers.is_empty(), |this| {
                 this.child(muted(t!("desktop_import.empty", source = state.source.label()), cx))
             })
@@ -682,52 +747,121 @@ impl RuskerApp {
                         .flex().flex_col().gap_3()
                         .children(groups.iter().map(|group| {
                             let group_blocked = !desktop_group_importable(group, &blocked);
-                            div().flex().flex_col().gap_2().children(group.project.as_ref().map(|project| {
-                                div().font_semibold().text_sm().child(t!("desktop_import.group.title", project = project).to_string())
-                            }))
-                            .children(group.members.iter().map(|&index| {
-                                let container = &state.containers[index];
-                                let ids: Vec<String> = group.members.iter().map(|&member| state.containers[member].id.clone()).collect();
-                                let reason = self.desktop_container_blocked(container);
-                                let disabled = group_blocked || state.running || state.scanning;
-                                div().p_3().border_1().border_color(cx.theme().border).rounded_md()
-                                    .flex_shrink_0().flex().flex_col().gap_2()
-                                    .child(Checkbox::new(("check-desktop-container", index))
-                                        .label(container.name.clone())
-                                        .checked(state.checked.contains(&container.id))
+                            let disabled = group_blocked || busy;
+                            // A blocked entry never counts toward the import,
+                            // so it is never shown as ticked either.
+                            let checked = !group_blocked
+                                && desktop_group_selected(group, &state.containers, &state.checked);
+                            let ids: Vec<String> = group.members.iter().map(|&member| state.containers[member].id.clone()).collect();
+                            let toggle = cx.listener(move |this, checked: &bool, _, cx| {
+                                this.toggle_desktop_containers(&ids, *checked, cx);
+                            });
+                            match &group.project {
+                                // Compose projects are selected as a unit, so
+                                // the checkbox sits on the project row.
+                                Some(project) => div().flex().flex_col().gap_2()
+                                    .child(Checkbox::new(("check-desktop-group", group.members[0]))
+                                        .label(t!("desktop_import.group.title", project = project).to_string())
+                                        .checked(checked)
                                         .disabled(disabled)
-                                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                            if this.desktop_import_running() || this.desktop_import_scanning() { return; }
-                                            for id in &ids {
-                                                if *checked { this.desktop_import.checked.insert(id.clone()); }
-                                                else { this.desktop_import.checked.remove(id); }
-                                            }
-                                            cx.notify();
-                                        })))
-                                    .when_some(container.compose_service.clone(), |this, service| this.child(muted(t!("desktop_import.container.service", service = service), cx)))
-                                    .child(muted(t!("desktop_import.container.meta", image = container.image, state = container.state), cx))
-                                    .child(muted(t!("desktop_import.container.source_id", id = container.id), cx))
-                                    .when_some(reason, |this, reason| this.child(div().text_sm()
-                                        .text_color(cx.theme().warning).child(t!("desktop_import.container.blocked", reason = reason).to_string())))
-                            }))
+                                        .on_click(toggle))
+                                    .children(group.members.iter().map(|&index| {
+                                        self.desktop_container_card(index, None, cx).ml_6()
+                                    })),
+                                None => {
+                                    let index = group.members[0];
+                                    let checkbox = Checkbox::new(("check-desktop-container", index))
+                                        .label(state.containers[index].name.clone())
+                                        .checked(checked)
+                                        .disabled(disabled)
+                                        .on_click(toggle);
+                                    self.desktop_container_card(index, Some(checkbox), cx)
+                                }
+                            }
                         })))))
             })
-            .when(state.running, |this| this.child(div().flex().flex_col().gap_2()
-                .child(div().flex().items_center().gap_2()
-                    .child(self.loading_ring(px(16.), None))
-                    .child(t!("desktop_import.running.notice").to_string()))
-                .child(div().text_sm().child(state.progress.message.clone()))))
+    }
+
+    fn toggle_desktop_containers(&mut self, ids: &[String], checked: bool, cx: &mut Context<Self>) {
+        if self.desktop_import_running() || self.desktop_import_scanning() {
+            return;
+        }
+        for id in ids {
+            if checked {
+                self.desktop_import.checked.insert(id.clone());
+            } else {
+                self.desktop_import.checked.remove(id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// One source container: its checkbox (standalone containers) or plain
+    /// name (Compose members, selected through the project row), then details.
+    fn desktop_container_card(
+        &self,
+        index: usize,
+        checkbox: Option<Checkbox>,
+        cx: &gpui_kit::App,
+    ) -> Div {
+        let container = &self.desktop_import.containers[index];
+        let reason = self.desktop_container_blocked(container);
+        div()
+            .p_3()
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .map(|this| match checkbox {
+                Some(checkbox) => this.child(checkbox),
+                None => this.child(div().text_sm().font_medium().child(container.name.clone())),
+            })
+            .when_some(container.compose_service.clone(), |this, service| {
+                this.child(muted(
+                    t!("desktop_import.container.service", service = service),
+                    cx,
+                ))
+            })
+            .child(muted(
+                t!(
+                    "desktop_import.container.meta",
+                    image = container.image,
+                    state = container.state
+                ),
+                cx,
+            ))
+            .child(muted(
+                t!("desktop_import.container.source_id", id = container.id),
+                cx,
+            ))
+            .when_some(reason, |this, reason| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(t!("desktop_import.container.blocked", reason = reason).to_string()),
+                )
+            })
     }
 }
 
 fn desktop_import_footer() -> Div {
-    div().flex().justify_end().child(
+    // Close sits rightmost; extra actions are appended before it via
+    // `flex_row_reverse`.
+    div().flex().flex_row_reverse().gap_2().child(
         button("close-desktop-import")
             .primary()
             .label(t!("desktop_import.action.close"))
             .on_click(|_, window, cx| window.close_dialog(cx)),
     )
 }
+
+/// Lines of the confirmation's selection list before it collapses into
+/// "…and N more".
+const CONFIRM_NAME_LINES: usize = 8;
 
 /// Localized connection hint for a desktop import source. The engine-side
 /// `connection_hint()` returns a fixed Chinese string; this maps to i18n keys.

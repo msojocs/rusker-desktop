@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, time::Duration};
 
 const NETWORK_ACTION_TIMEOUT: Duration = Duration::from_secs(60);
-const BATCH_LABEL: &str = "com.rusker.desktop.import.batch";
+use super::IMPORT_BATCH_LABEL as BATCH_LABEL;
 
 #[derive(Clone, Debug)]
 pub(super) struct NetworkPlan {
@@ -138,6 +138,17 @@ fn network_order(a: &str, b: &str, primary: Option<&str>) -> std::cmp::Ordering 
     b_primary.cmp(&a_primary).then_with(|| a.cmp(b))
 }
 
+/// Driver options that only restate the defaults the target recreates
+/// anyway. Recent Docker Engine/Compose write both IP-family flags onto every
+/// network they create; any other option is a real customization.
+fn default_network_option((key, value): (&String, &Value)) -> bool {
+    matches!(
+        (key.as_str(), value.as_str()),
+        ("com.docker.network.enable_ipv4", Some("true"))
+            | ("com.docker.network.enable_ipv6", Some("false"))
+    )
+}
+
 fn validate_source_network(name: &str, network: &Value) -> Result<(), EngineError> {
     let reject = || network_unsupported(name);
     if network
@@ -150,6 +161,10 @@ fn validate_source_network(name: &str, network: &Value) -> Result<(), EngineErro
             .get("EnableIPv6")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+        || !network
+            .get("EnableIPv4")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
         || network
             .get("Attachable")
             .and_then(Value::as_bool)
@@ -161,7 +176,7 @@ fn validate_source_network(name: &str, network: &Value) -> Result<(), EngineErro
         || network
             .get("Options")
             .and_then(Value::as_object)
-            .is_some_and(|v| !v.is_empty())
+            .is_some_and(|options| !options.iter().all(default_network_option))
         || network
             .get("ConfigFrom")
             .and_then(|config| config.get("Network"))
@@ -411,11 +426,47 @@ mod tests {
     }
 
     #[test]
+    fn network_validation_accepts_default_ip_family_options() {
+        // Docker Desktop (Compose 5.6) network as reported by `network inspect`.
+        let network = json!({
+            "Name": "project1_default",
+            "Scope": "local",
+            "Driver": "bridge",
+            "EnableIPv4": true,
+            "EnableIPv6": false,
+            "IPAM": {
+                "Driver": "default",
+                "Options": null,
+                "Config": [{"Subnet": "172.18.0.0/16", "Gateway": "172.18.0.1"}]
+            },
+            "Internal": false,
+            "Attachable": false,
+            "Ingress": false,
+            "ConfigFrom": {"Network": ""},
+            "ConfigOnly": false,
+            "Options": {
+                "com.docker.network.enable_ipv4": "true",
+                "com.docker.network.enable_ipv6": "false"
+            },
+            "Labels": {"com.docker.compose.project": "project1"},
+            "Containers": {}
+        });
+        let inspected: bollard::models::NetworkInspect = serde_json::from_value(network).unwrap();
+        let network = serde_json::to_value(inspected).unwrap();
+        assert!(validate_source_network("project1_default", &network).is_ok());
+    }
+
+    #[test]
     fn network_validation_rejects_unsupported_boundaries() {
         for extra in [
             json!({"Driver":"overlay"}),
             json!({"EnableIPv6":true}),
+            json!({"EnableIPv4":false}),
             json!({"Options":{"com.docker.network.bridge.name":"br0"}}),
+            json!({"Options":{"com.docker.network.enable_ipv4":"false"}}),
+            json!({"Options":{"com.docker.network.enable_ipv6":"true"}}),
+            json!({"Options":{"com.docker.network.enable_ipv4":"true",
+                "com.docker.network.driver.mtu":"1400"}}),
             json!({"IPAM":{"Config":[{"Subnet":"10.0.0.0/24","IPRange":"10.0.0.0/25"}]}}),
             json!({"ConfigFrom":{"Network":"other"}}),
         ] {

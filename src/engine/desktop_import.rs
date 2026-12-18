@@ -68,6 +68,58 @@ pub struct DesktopImportProgress {
     pub message: String,
 }
 
+/// Label carried by every container, volume and network one import batch
+/// creates on the target.
+const IMPORT_BATCH_LABEL: &str = "com.rusker.desktop.import.batch";
+
+/// A container recreated on the target, with what a rollback needs to undo it.
+#[derive(Debug)]
+struct ImportedContainer {
+    /// Report line: name and new short ID.
+    label: String,
+    name: String,
+    /// Target container ID.
+    id: String,
+    /// Source IDs of the networks it is attached to.
+    networks: Vec<String>,
+    /// Source names of the volumes it mounts.
+    volumes: Vec<String>,
+}
+
+/// Target volumes and networks created by one batch, shared across its
+/// containers, with how many imported containers use each.
+#[derive(Default)]
+struct BatchResources {
+    /// Source volume name → target volume.
+    volumes: HashMap<String, String>,
+    volume_users: HashMap<String, usize>,
+    /// Source network ID → target network ID, for every network in use.
+    imported_networks: HashMap<String, String>,
+    /// The subset this batch created (and may therefore remove).
+    created_networks: HashMap<String, String>,
+    network_users: HashMap<String, usize>,
+}
+
+/// Reorder the selection so each Compose project's members are contiguous,
+/// keeping the order of first appearance; other containers stay in place.
+fn group_by_project(ids: Vec<String>, projects: &HashMap<String, String>) -> Vec<String> {
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut keyed: Vec<(usize, String)> = ids
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let key = match projects.get(&id) {
+                Some(project) => *first.entry(project.as_str()).or_insert(index),
+                None => index,
+            };
+            (key, id)
+        })
+        .collect();
+    // Stable, so members keep their relative order.
+    keyed.sort_by_key(|(key, _)| *key);
+    keyed.into_iter().map(|(_, id)| id).collect()
+}
+
 impl DockerEngine {
     async fn desktop_source(source: DesktopImportSource) -> Result<Self, EngineError> {
         #[cfg(windows)]
@@ -224,8 +276,12 @@ impl DockerEngine {
                 t!("engine.desktop.same_engine"),
             ));
         }
-        self.validate_compose_import_selection(&source, &ids)
+        let projects = self
+            .validate_compose_import_selection(&source, &ids)
             .await?;
+        // Run each Compose project's members back to back, so a failure rolls
+        // the project back before any later member of it is attempted.
+        let ids = group_by_project(ids, &projects);
         // TempDir is private and removes archives (which can contain secrets) on every exit path.
         let scratch = tempfile::tempdir()
             .map_err(|error| EngineError::operation(t!("engine.desktop.prepare_scratch"), error))?;
@@ -237,10 +293,12 @@ impl DockerEngine {
                 .unwrap_or_default()
                 .as_nanos()
         );
-        let mut volumes = HashMap::new();
-        let mut imported_networks = HashMap::new();
-        let mut created_networks = HashMap::new();
-        let mut network_users: HashMap<String, usize> = HashMap::new();
+        let mut resources = BatchResources::default();
+        // Successful members of each project, kept until the batch ends so a
+        // later failing member can roll them back.
+        let mut project_imports: HashMap<String, Vec<(ImportedContainer, Option<String>)>> =
+            HashMap::new();
+        let mut failed_projects = std::collections::HashSet::new();
         let mut report = DesktopImportReport::default();
         let mut seen = std::collections::HashSet::new();
         for (index, id) in ids.iter().enumerate() {
@@ -259,34 +317,77 @@ impl DockerEngine {
                 )
                 .into_owned(),
             });
+            let project = projects.get(id);
+            if let Some(project) = project.filter(|project| failed_projects.contains(*project)) {
+                report.failures.push(
+                    t!(
+                        "engine.desktop.project_skipped",
+                        id = short_id(id),
+                        project = project
+                    )
+                    .into_owned(),
+                );
+                progress.send_modify(|progress| progress.completed = index + 1);
+                continue;
+            }
             let mut created_volumes = Vec::new();
             let mut image = None;
+            let mut create_started = false;
             let result = self
                 .import_desktop_container(
                     &source,
                     id,
                     &mut image,
+                    &mut create_started,
                     &batch,
                     scratch.path(),
-                    &mut volumes,
+                    &mut resources.volumes,
                     &mut created_volumes,
-                    &mut imported_networks,
-                    &mut created_networks,
-                    &mut network_users,
+                    &mut resources.imported_networks,
+                    &mut resources.created_networks,
+                    &mut resources.network_users,
                     &progress,
                 )
                 .await;
             match result {
-                Ok(name) => report.imported.push(name),
+                Ok(imported) => {
+                    for volume in &imported.volumes {
+                        *resources.volume_users.entry(volume.clone()).or_default() += 1;
+                    }
+                    report.imported.push(imported.label.clone());
+                    if let Some(project) = project {
+                        project_imports
+                            .entry(project.clone())
+                            .or_default()
+                            .push((imported, image));
+                    }
+                }
                 Err(error) => {
-                    let mut detail =
-                        t!("engine.desktop.id_detail", id = short_id(id), error = error)
-                            .into_owned();
+                    // Name the failed container so the report matches the
+                    // selection list; fall back to the short ID if the source
+                    // can no longer be read.
+                    let name = timeout(REQUEST_TIMEOUT, source.client.inspect_container(id, None))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|inspect| inspect.name)
+                        .map(|name| name.trim_start_matches('/').to_owned())
+                        .filter(|name| !name.is_empty());
+                    let mut detail = match name {
+                        Some(name) => t!(
+                            "engine.desktop.named_detail",
+                            name = name,
+                            id = short_id(id),
+                            error = error
+                        ),
+                        None => t!("engine.desktop.id_detail", id = short_id(id), error = error),
+                    }
+                    .into_owned();
                     // Only resources created by this attempt are eligible for cleanup.
                     for (original, target) in created_volumes {
                         match self.remove_volume(&target).await {
                             Ok(()) => {
-                                volumes.remove(&original);
+                                resources.volumes.remove(&original);
                             }
                             Err(error) => detail.push_str(&t!(
                                 "engine.desktop.leftover_volume_cleanup_failed",
@@ -295,37 +396,36 @@ impl DockerEngine {
                             )),
                         }
                     }
-                    let unused: Vec<_> = created_networks
-                        .iter()
-                        .filter(|(source_id, _)| {
-                            network_users.get(*source_id).copied().unwrap_or(0) == 0
-                        })
-                        .map(|(source_id, target_id)| (source_id.clone(), target_id.clone()))
-                        .collect();
-                    for (source_id, target_id) in unused {
-                        let removed = with_timeout(
-                            &t!("engine.desktop.network_action", name = target_id),
-                            ACTION_TIMEOUT,
-                            self.client.remove_network(&target_id),
-                        )
-                        .await;
-                        match removed {
-                            Ok(()) => {
-                                created_networks.remove(&source_id);
-                                imported_networks.remove(&source_id);
-                            }
-                            Err(error) => detail.push_str(&t!(
-                                "engine.desktop.leftover_network_cleanup_failed",
-                                target = target_id,
-                                error = error
-                            )),
-                        }
+                    let mut notes = Vec::new();
+                    if let Some(project) = project {
+                        failed_projects.insert(project.clone());
+                        let members = project_imports.remove(project).unwrap_or_default();
+                        notes = self
+                            .roll_back_project(
+                                project,
+                                members,
+                                &mut resources,
+                                &mut report,
+                                &mut detail,
+                            )
+                            .await;
                     }
-                    // An interrupted create may have succeeded remotely. Do not delete its image.
-                    if let Some(image) = image {
-                        detail.push_str(&t!("engine.desktop.interrupted_hint", image = image));
+                    self.remove_unused_networks(&mut resources, &mut detail)
+                        .await;
+                    match image {
+                        // Nothing was created from the copied image yet, so it
+                        // can go. An interrupted create, though, may have
+                        // succeeded remotely and still use it.
+                        Some(image) if !create_started => {
+                            self.remove_copied_image(&image, &mut detail).await;
+                        }
+                        Some(image) => {
+                            detail.push_str(&t!("engine.desktop.interrupted_hint", image = image));
+                        }
+                        None => {}
                     }
                     report.failures.push(detail);
+                    report.failures.extend(notes);
                 }
             }
             progress.send_modify(|progress| progress.completed = index + 1);
@@ -333,11 +433,167 @@ impl DockerEngine {
         Ok(report)
     }
 
+    /// Remove the already imported members of a Compose project whose import
+    /// failed, plus the volumes and images only they used, so the project is
+    /// either imported whole or not at all. Returns one report line per member.
+    async fn roll_back_project(
+        &self,
+        project: &str,
+        members: Vec<(ImportedContainer, Option<String>)>,
+        resources: &mut BatchResources,
+        report: &mut DesktopImportReport,
+        detail: &mut String,
+    ) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut volumes = Vec::new();
+        let mut images = Vec::new();
+        for (member, image) in members {
+            let options = RemoveContainerOptionsBuilder::default()
+                .force(true)
+                .v(false)
+                .build();
+            let removed = with_timeout(
+                &t!("engine.desktop.cleanup_imported_container"),
+                ACTION_TIMEOUT,
+                self.client.remove_container(&member.id, Some(options)),
+            )
+            .await;
+            match removed {
+                Ok(()) => {
+                    report.imported.retain(|label| label != &member.label);
+                    for network in &member.networks {
+                        if let Some(users) = resources.network_users.get_mut(network) {
+                            *users = users.saturating_sub(1);
+                        }
+                    }
+                    for volume in &member.volumes {
+                        if let Some(users) = resources.volume_users.get_mut(volume) {
+                            *users = users.saturating_sub(1);
+                        }
+                    }
+                    volumes.extend(member.volumes);
+                    images.extend(image);
+                    notes.push(
+                        t!(
+                            "engine.desktop.project_rolled_back",
+                            name = member.name,
+                            project = project
+                        )
+                        .into_owned(),
+                    );
+                }
+                // The container stays, and so does everything it uses.
+                Err(error) => notes.push(
+                    t!(
+                        "engine.desktop.project_rollback_failed",
+                        name = member.name,
+                        project = project,
+                        error = error
+                    )
+                    .into_owned(),
+                ),
+            }
+        }
+        for original in volumes {
+            if resources.volume_users.get(&original).copied().unwrap_or(0) > 0 {
+                continue;
+            }
+            let Some(target) = resources.volumes.get(&original).cloned() else {
+                continue;
+            };
+            match self.remove_volume(&target).await {
+                Ok(()) => {
+                    resources.volumes.remove(&original);
+                }
+                Err(error) => detail.push_str(&t!(
+                    "engine.desktop.leftover_volume_cleanup_failed",
+                    target = target,
+                    error = error
+                )),
+            }
+        }
+        for image in images {
+            self.remove_copied_image(&image, detail).await;
+        }
+        notes
+    }
+
+    /// Remove networks this batch created that no imported container uses.
+    async fn remove_unused_networks(&self, resources: &mut BatchResources, detail: &mut String) {
+        let unused: Vec<_> = resources
+            .created_networks
+            .iter()
+            .filter(|(source_id, _)| {
+                resources
+                    .network_users
+                    .get(*source_id)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+            })
+            .map(|(source_id, target_id)| (source_id.clone(), target_id.clone()))
+            .collect();
+        for (source_id, target_id) in unused {
+            let removed = with_timeout(
+                &t!("engine.desktop.network_action", name = target_id),
+                ACTION_TIMEOUT,
+                self.client.remove_network(&target_id),
+            )
+            .await;
+            match removed {
+                Ok(()) => {
+                    resources.created_networks.remove(&source_id);
+                    resources.imported_networks.remove(&source_id);
+                }
+                Err(error) => detail.push_str(&t!(
+                    "engine.desktop.leftover_network_cleanup_failed",
+                    target = target_id,
+                    error = error
+                )),
+            }
+        }
+    }
+
+    /// Remove an image this batch copied. Never forced: an image that some
+    /// container still uses (409) or that never finished loading (404) is
+    /// left alone without complaint.
+    async fn remove_copied_image(&self, image: &str, detail: &mut String) {
+        let options = RemoveImageOptionsBuilder::default()
+            .force(false)
+            .noprune(false)
+            .build();
+        let error = match timeout(
+            ACTION_TIMEOUT,
+            self.client.remove_image(image, Some(options), None),
+        )
+        .await
+        {
+            Ok(Ok(_))
+            | Ok(Err(BollardError::DockerResponseServerError {
+                status_code: 404 | 409,
+                ..
+            })) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => EngineError::Timeout {
+                action: t!("engine.action.remove_image").into_owned(),
+                seconds: ACTION_TIMEOUT.as_secs(),
+            }
+            .to_string(),
+        };
+        detail.push_str(&t!(
+            "engine.desktop.leftover_image_cleanup_failed",
+            image = image,
+            error = error
+        ));
+    }
+
+    /// Checks the selection before anything is copied and returns the Compose
+    /// project of each selected container that belongs to one.
     async fn validate_compose_import_selection(
         &self,
         source: &Self,
         ids: &[String],
-    ) -> Result<(), EngineError> {
+    ) -> Result<HashMap<String, String>, EngineError> {
         let source_containers = with_timeout(
             &t!("engine.desktop.scan_source_containers"),
             REQUEST_TIMEOUT,
@@ -347,23 +603,25 @@ impl DockerEngine {
         )
         .await?;
         let selected: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let projects: std::collections::HashSet<String> = source_containers
-            .iter()
-            .filter(|container| {
-                container.id.as_deref().is_some_and(|id| {
-                    selected
-                        .iter()
-                        .any(|selected| id == *selected || id.starts_with(selected))
-                })
-            })
-            .filter_map(|container| {
+        let mut selected_projects = HashMap::new();
+        for container in &source_containers {
+            let (Some(id), Some(project)) = (
+                container.id.as_deref(),
                 container
                     .labels
                     .as_ref()
-                    .and_then(|labels| labels.get(crate::model::COMPOSE_PROJECT_LABEL))
-                    .cloned()
-            })
-            .collect();
+                    .and_then(|labels| labels.get(crate::model::COMPOSE_PROJECT_LABEL)),
+            ) else {
+                continue;
+            };
+            for selected in &selected {
+                if id == *selected || id.starts_with(selected) {
+                    selected_projects.insert(selected.to_string(), project.clone());
+                }
+            }
+        }
+        let projects: std::collections::HashSet<String> =
+            selected_projects.values().cloned().collect();
         if !projects.is_empty() {
             for project in &projects {
                 let members: Vec<&str> = source_containers
@@ -476,15 +734,19 @@ impl DockerEngine {
                 networks::check_network_absent(self, &plan.name).await?;
             }
         }
-        Ok(())
+        Ok(selected_projects)
     }
 
+    /// Recreate one source container on the target. `create_started` is set
+    /// right before the create request: from then on the container may exist
+    /// on the target even if this returns an error.
     #[allow(clippy::too_many_arguments)]
     async fn import_desktop_container(
         &self,
         source: &Self,
         id: &str,
         imported_image: &mut Option<String>,
+        create_started: &mut bool,
         batch: &str,
         scratch: &Path,
         volumes: &mut HashMap<String, String>,
@@ -493,7 +755,7 @@ impl DockerEngine {
         created_networks: &mut HashMap<String, String>,
         network_users: &mut HashMap<String, usize>,
         progress: &watch::Sender<DesktopImportProgress>,
-    ) -> Result<String, EngineError> {
+    ) -> Result<ImportedContainer, EngineError> {
         let inspect = with_timeout(
             &t!("engine.desktop.read_source_container"),
             REQUEST_TIMEOUT,
@@ -549,6 +811,12 @@ impl DockerEngine {
         self.copy_source_image(source, &image, name, scratch, imported_image, progress)
             .await?;
         let mut body = create_body(&inspect, &image.reference)?;
+        // Same batch marker as the volumes and networks, so everything one
+        // import created can be found together.
+        body.labels
+            .get_or_insert_with(HashMap::new)
+            .insert(IMPORT_BATCH_LABEL.into(), batch.into());
+        let mut used_volumes = Vec::new();
         let mut mounts = body
             .host_config
             .as_mut()
@@ -583,7 +851,7 @@ impl DockerEngine {
                 self.ensure_volume_absent(&t!("engine.desktop.check_target_volume"), &target)
                     .await?;
                 let mut labels = volume.labels.clone();
-                labels.insert("com.rusker.desktop.import.batch".into(), batch.into());
+                labels.insert(IMPORT_BATCH_LABEL.into(), batch.into());
                 with_timeout(
                     &t!("engine.desktop.create_target_volume"),
                     ACTION_TIMEOUT,
@@ -602,7 +870,7 @@ impl DockerEngine {
                 .await?;
                 if created_volume
                     .labels
-                    .get("com.rusker.desktop.import.batch")
+                    .get(IMPORT_BATCH_LABEL)
                     .map(String::as_str)
                     != Some(batch)
                 {
@@ -634,6 +902,7 @@ impl DockerEngine {
                 mount.destination.as_deref().unwrap(),
                 !mount.rw.unwrap_or(true),
             ));
+            used_volumes.push(original.to_string());
         }
         body.host_config.as_mut().unwrap().mounts = (!mounts.is_empty()).then_some(mounts);
         // Recheck after the long copy; a separately started source must not be reported as consistent.
@@ -697,6 +966,7 @@ impl DockerEngine {
             })?;
         }
         mounts::check_bind_paths(&planned_bind_mounts).await?;
+        *create_started = true;
         let created = with_timeout(
             &t!("engine.desktop.create_imported_container"),
             ACTION_TIMEOUT,
@@ -755,12 +1025,21 @@ impl DockerEngine {
         for (source_id, _, _, _, _) in &attached_networks {
             *network_users.entry(source_id.clone()).or_default() += 1;
         }
-        Ok(t!(
-            "engine.desktop.imported_name",
-            name = name,
-            id = short_id(&created.id)
-        )
-        .into_owned())
+        Ok(ImportedContainer {
+            label: t!(
+                "engine.desktop.imported_name",
+                name = name,
+                id = short_id(&created.id)
+            )
+            .into_owned(),
+            name: name.to_owned(),
+            id: created.id,
+            networks: attached_networks
+                .into_iter()
+                .map(|(source_id, _, _, _, _)| source_id)
+                .collect(),
+            volumes: used_volumes,
+        })
     }
 
     async fn ensure_volume_quiet(&self, name: &str) -> Result<(), EngineError> {
@@ -1295,6 +1574,7 @@ mod tests {
                 &source,
                 "source",
                 &mut imported_image,
+                &mut false,
                 "test",
                 scratch.path(),
                 &mut HashMap::new(),
@@ -1308,13 +1588,14 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(result.contains("example"));
+        assert!(result.label.contains("example"));
         assert_eq!(imported_image.as_deref(), Some("old:latest"));
         let requests = target_task.await.unwrap();
         assert!(requests[2].starts_with("POST "));
         assert!(requests[2].contains("image-stream"));
         assert!(requests[4].contains("SECRET=example"));
         assert!(requests[4].contains("\"Image\":\"old:latest\""));
+        assert!(requests[4].contains("\"com.rusker.desktop.import.batch\":\"test\""));
         let requests = source_task.await.unwrap();
         assert!(requests[2].contains("names=old%3Alatest"));
         assert!(requests.iter().all(|request| request.starts_with("GET ")));
@@ -1355,6 +1636,7 @@ mod tests {
                 &source,
                 "source",
                 &mut imported_image,
+                &mut false,
                 "test",
                 scratch.path(),
                 &mut HashMap::new(),
@@ -1399,6 +1681,7 @@ mod tests {
                 &source,
                 "source",
                 &mut None,
+                &mut false,
                 "test",
                 scratch.path(),
                 &mut HashMap::new(),
@@ -1487,6 +1770,7 @@ mod tests {
                 &source,
                 "source",
                 &mut None,
+                &mut false,
                 "test",
                 scratch.path(),
                 &mut volumes,
@@ -1531,6 +1815,7 @@ mod tests {
                 &source,
                 "source",
                 &mut None,
+                &mut false,
                 "test",
                 scratch.path(),
                 &mut HashMap::new(),
@@ -1670,5 +1955,146 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             assert!(validate_source(&inspect(value.clone())).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn compose_members_run_back_to_back_in_first_seen_order() {
+        let projects = HashMap::from([
+            ("web".to_string(), "shop".to_string()),
+            ("db".to_string(), "shop".to_string()),
+            ("api".to_string(), "blog".to_string()),
+        ]);
+        let ids = ["web", "solo", "api", "db", "other"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            group_by_project(ids, &projects),
+            ["web", "db", "solo", "api", "other"]
+        );
+    }
+
+    fn imported(name: &str) -> ImportedContainer {
+        ImportedContainer {
+            label: format!("{name} (new)"),
+            name: name.into(),
+            id: format!("{name}-id"),
+            networks: vec!["net".into()],
+            volumes: vec!["data".into()],
+        }
+    }
+
+    fn shared_resources() -> BatchResources {
+        BatchResources {
+            volumes: HashMap::from([("data".into(), "data".into())]),
+            volume_users: HashMap::from([("data".into(), 1)]),
+            imported_networks: HashMap::from([("net".into(), "target-net".into())]),
+            created_networks: HashMap::from([("net".into(), "target-net".into())]),
+            network_users: HashMap::from([("net".into(), 1)]),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_project_removes_its_imported_members_and_their_resources() {
+        let (target, target_task) = mock_engine(vec![
+            ("/containers/web-id?", 204, String::new()),
+            ("/volumes/data", 204, String::new()),
+            // Still used by a container outside the project: kept, no complaint.
+            (
+                "/images/web:latest",
+                409,
+                json!({"message":"image is in use"}).to_string(),
+            ),
+            ("/networks/target-net", 204, String::new()),
+        ])
+        .await;
+        let mut resources = shared_resources();
+        let mut report = DesktopImportReport {
+            imported: vec!["web (new)".into(), "solo (new)".into()],
+            failures: Vec::new(),
+        };
+        let mut detail = String::new();
+        let notes = timeout(Duration::from_secs(5), async {
+            let notes = target
+                .roll_back_project(
+                    "shop",
+                    vec![(imported("web"), Some("web:latest".into()))],
+                    &mut resources,
+                    &mut report,
+                    &mut detail,
+                )
+                .await;
+            target
+                .remove_unused_networks(&mut resources, &mut detail)
+                .await;
+            notes
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.imported, ["solo (new)"]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("web"), "{notes:?}");
+        assert!(detail.is_empty(), "{detail}");
+        assert!(resources.volumes.is_empty());
+        assert!(resources.created_networks.is_empty());
+        let requests = target_task.await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| request.starts_with("DELETE ")));
+        // Volumes are kept on container removal; they go only once unused.
+        assert!(requests[0].contains("v=false"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn member_that_cannot_be_removed_keeps_what_it_uses() {
+        let (target, target_task) = mock_engine(vec![(
+            "/containers/web-id?",
+            500,
+            json!({"message":"busy"}).to_string(),
+        )])
+        .await;
+        let mut resources = shared_resources();
+        let mut report = DesktopImportReport {
+            imported: vec!["web (new)".into()],
+            failures: Vec::new(),
+        };
+        let mut detail = String::new();
+        let notes = timeout(Duration::from_secs(5), async {
+            let notes = target
+                .roll_back_project(
+                    "shop",
+                    vec![(imported("web"), Some("web:latest".into()))],
+                    &mut resources,
+                    &mut report,
+                    &mut detail,
+                )
+                .await;
+            // Its network is still in use, so nothing is removed here either.
+            target
+                .remove_unused_networks(&mut resources, &mut detail)
+                .await;
+            notes
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.imported, ["web (new)"]);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(resources.volumes.len(), 1);
+        assert_eq!(resources.created_networks.len(), 1);
+        assert_eq!(target_task.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn copied_image_cleanup_ignores_missing_images() {
+        let (target, target_task) =
+            mock_engine(vec![("/images/old:latest", 404, not_found())]).await;
+        let mut detail = String::new();
+        timeout(
+            Duration::from_secs(5),
+            target.remove_copied_image("old:latest", &mut detail),
+        )
+        .await
+        .unwrap();
+        assert!(detail.is_empty(), "{detail}");
+        assert!(target_task.await.unwrap()[0].starts_with("DELETE "));
     }
 }
