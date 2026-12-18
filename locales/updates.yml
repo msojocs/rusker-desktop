@@ -36,29 +36,17 @@ updates.available_version:
   en: "Available version"
   zh-CN: "可用版本"
 updates.download:
-  en: "Download update"
-  zh-CN: "下载更新"
+  en: "Download new version"
+  zh-CN: "下载新版本"
 updates.release_notes:
   en: "Release notes"
   zh-CN: "发布说明"
-updates.progress:
-  en: "Downloading: %{downloaded} / %{total} (SHA-256 verification follows)"
-  zh-CN: "正在下载：%{downloaded} / %{total}（下载后校验 SHA-256）"
 updates.cancel:
   en: "Cancel download"
   zh-CN: "取消下载"
 updates.downloaded:
-  en: "Download verified. Save the installer, then quit Rusker and run the saved file to install. The temporary download is removed when you quit, change channels, or check again."
-  zh-CN: "下载并校验完成。请先另存安装包，再退出 Rusker 运行保存的文件进行安装。退出、切换通道或重新检查时会删除临时下载文件。"
-updates.save:
-  en: "Save installer as…"
-  zh-CN: "安装包另存为…"
-updates.saved:
-  en: "Installer saved to %{path}"
-  zh-CN: "安装包已保存到 %{path}"
-updates.save_elsewhere:
-  en: "Choose a location outside the temporary download folder."
-  zh-CN: "请选择临时下载文件夹之外的保存位置。"
+  en: "Download verified. Click Install to quit Rusker and start the installer."
+  zh-CN: "下载并校验完成。点击“安装”后 Rusker 将退出并启动安装程序。"
 updates.reveal:
   en: "Show in folder"
   zh-CN: "在文件夹中显示"
@@ -80,18 +68,12 @@ updates.dialog.version_change:
 updates.dialog.no_notes:
   en: "No release notes were included. Open GitHub Releases to view full details."
   zh-CN: "未附带发布说明，可点击“发布说明”在 GitHub Releases 查看完整详情。"
-updates.dialog.background_hint:
-  en: "SHA-256 will be verified automatically after download. You can continue working in the background."
-  zh-CN: "下载完成后将自动校验 SHA-256，可切换到后台继续使用。"
 updates.dialog.later:
   en: "Later"
   zh-CN: "稍后再说"
 updates.dialog.close:
   en: "Close"
   zh-CN: "关闭"
-updates.dialog.download_background:
-  en: "Download in background"
-  zh-CN: "后台下载"
 updates.dialog.continue_background:
   en: "Continue in background"
   zh-CN: "后台继续"
@@ -99,8 +81,8 @@ updates.view_details:
   en: "View details"
   zh-CN: "查看详情"
 updates.downloading_percent:
-  en: "Downloading %{percent}%"
-  zh-CN: "下载中 %{percent}%"
+  en: "Downloading... %{percent}%"
+  zh-CN: "下载中... %{percent}%"
 updates.ready_badge:
   en: "Update ready"
   zh-CN: "更新就绪"
@@ -111,8 +93,26 @@ updates.tooltip.downloading:
   en: "Downloading v%{version} in background (%{downloaded} / %{total}) — click to view"
   zh-CN: "正在后台下载 v%{version}（%{downloaded} / %{total}），点击查看详情"
 updates.tooltip.ready:
-  en: "v%{version} is downloaded and verified — click to save installer"
-  zh-CN: "v%{version} 已下载并校验完成，点击保存安装包"
+  en: "v%{version} is downloaded and verified — click to install"
+  zh-CN: "v%{version} 已下载并校验完成，点击安装"
 updates.notify.ready:
-  en: "Rusker v%{version} downloaded and verified. Click the update button in the top bar to save the installer."
-  zh-CN: "Rusker v%{version} 已下载并校验完成，可点击顶部更新按钮保存安装包。"
+  en: "Rusker v%{version} downloaded and verified. Click the update button in the top bar to install."
+  zh-CN: "Rusker v%{version} 已下载并校验完成，可点击顶部更新按钮进行安装。"
+updates.install:
+  en: "Install"
+  zh-CN: "安装"
+updates.installing:
+  en: "Starting installer…"
+  zh-CN: "正在启动安装…"
+updates.install_blocked:
+  en: "Containers are being imported. Install the update after the import finishes."
+  zh-CN: "正在导入容器，请在导入完成后再安装更新。"
+updates.verifying:
+  en: "Verifying…"
+  zh-CN: "校验中..."
+updates.downloading_mirror_percent:
+  en: "Downloading via mirror... %{percent}%"
+  zh-CN: "镜像下载中... %{percent}%"
+updates.channel_locked:
+  en: "A downloaded update is waiting to be installed. Install it or restart Rusker before switching channels."
+  zh-CN: "已下载的更新尚未安装。安装或重启 Rusker 后才能切换通道。"

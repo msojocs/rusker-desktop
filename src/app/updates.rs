@@ -1,6 +1,12 @@
 //! Update I/O runs on a lazily created Tokio runtime, independently of Engine
-//! connectivity. Keep the downloaded TempDir alive until the user leaves the
-//! app or starts another check/download.
+//! connectivity. A verified download stays in its private TempDir until the
+//! user installs it, discards it (a newer release replaces it) or quits.
+//!
+//! The UI has one primary action that morphs with the state, both in the
+//! dialog and on the settings page: "Download new version" ->
+//! "Downloading... n%" -> "Verifying…" -> "Install". Installing moves the
+//! installer out of the TempDir, launches it and quits Rusker, because the
+//! installer cannot replace files while the app is running.
 
 use std::sync::Arc;
 
@@ -12,12 +18,12 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px, relative, App, Context, Div, InteractiveElement as _, ParentElement as _, Stateful,
+    px, App, Context, Div, InteractiveElement as _, ParentElement as _, Stateful,
     StatefulInteractiveElement as _, Styled as _, Task, Window,
 };
 use rusker_desktop::update::{
-    DownloadProgress, DownloadedUpdate, ReleaseUpdate, UpdateChannel, UpdateService,
-    CURRENT_VERSION,
+    clean_update_cache, DownloadProgress, DownloadedUpdate, ReleaseUpdate, UpdateChannel,
+    UpdateService, CURRENT_VERSION,
 };
 use tokio::{runtime::Runtime, task::AbortHandle};
 
@@ -35,10 +41,11 @@ pub(super) struct UpdateState {
     operation: Option<UpdateOperation>,
     available: Option<ReleaseUpdate>,
     downloaded: Option<Arc<DownloadedUpdate>>,
-    saved_path: Option<std::path::PathBuf>,
     progress: DownloadProgress,
     checked: bool,
     dialog_open: bool,
+    /// The installer was launched and Rusker is quitting.
+    installing: bool,
     error: Option<String>,
     worker: Option<AbortHandle>,
     task: Option<Task<()>>,
@@ -56,10 +63,10 @@ impl Default for UpdateState {
             operation: None,
             available: None,
             downloaded: None,
-            saved_path: None,
             progress: DownloadProgress::default(),
             checked: false,
             dialog_open: false,
+            installing: false,
             error: None,
             worker: None,
             task: None,
@@ -92,18 +99,50 @@ impl UpdateState {
         let service = UpdateService::new().map_err(|error| error.to_string())?;
         Ok((self.runtime.as_ref().expect("initialized").clone(), service))
     }
+
+    fn downloading(&self) -> bool {
+        self.operation == Some(UpdateOperation::Download)
+    }
+
+    /// Label of the single primary action; see the module docs.
+    fn primary_label(&self) -> String {
+        if self.installing {
+            t!("updates.installing").into_owned()
+        } else if self.downloading() {
+            progress_label(self.progress)
+        } else if self.downloaded.is_some() {
+            t!("updates.install").into_owned()
+        } else {
+            t!("updates.download").into_owned()
+        }
+    }
+
+    /// The primary action is clickable only when it starts something.
+    fn primary_enabled(&self) -> bool {
+        !self.installing && self.operation.is_none()
+    }
 }
 
-fn download_percentage(progress: DownloadProgress) -> (f32, u8) {
+fn download_percentage(progress: DownloadProgress) -> u8 {
     if progress.total_bytes == 0 || progress.downloaded_bytes == 0 {
-        return (0.0, 0);
+        return 0;
     }
     if progress.downloaded_bytes >= progress.total_bytes {
-        return (1.0, 100);
+        return 100;
     }
-    let ratio = (progress.downloaded_bytes as f64 / progress.total_bytes as f64).clamp(0.0, 1.0);
-    let percent = ((ratio * 100.0).floor() as u8).min(99);
-    (ratio as f32, percent)
+    let ratio = progress.downloaded_bytes as f64 / progress.total_bytes as f64;
+    ((ratio * 100.0).floor() as u8).min(99)
+}
+
+fn progress_label(progress: DownloadProgress) -> String {
+    let percent = download_percentage(progress);
+    if progress.verifying {
+        t!("updates.verifying").into_owned()
+    } else if progress.mirror {
+        t!("updates.downloading_mirror_percent", percent = percent).into_owned()
+    } else {
+        t!("updates.downloading_percent", percent = percent).into_owned()
+    }
 }
 
 fn channel_label(channel: UpdateChannel) -> String {
@@ -113,22 +152,6 @@ fn channel_label(channel: UpdateChannel) -> String {
     }
 }
 
-fn progress_bar(fraction: f32, cx: &App) -> Div {
-    div()
-        .h(px(8.))
-        .w_full()
-        .rounded_full()
-        .bg(cx.theme().secondary)
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(relative(fraction))
-                .rounded_full()
-                .bg(cx.theme().primary),
-        )
-}
-
 impl RuskerApp {
     pub(super) fn check_for_updates_on_startup(&mut self, cx: &mut Context<Self>) {
         if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
@@ -136,21 +159,20 @@ impl RuskerApp {
         }
     }
 
-    fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
-        if self.updates.operation.is_some() {
+    /// `startup` checks are quiet: failures are ignored and a found update
+    /// only shows the app-bar button instead of opening the dialog.
+    fn check_for_updates(&mut self, startup: bool, cx: &mut Context<Self>) {
+        if self.updates.operation.is_some() || self.updates.installing {
             return;
         }
-        if !silent {
+        if !startup {
             self.updates.error = None;
             self.updates.checked = false;
-            self.updates.available = None;
-            self.updates.downloaded = None;
-            self.updates.saved_path = None;
         }
         let (runtime, service) = match self.updates.client() {
             Ok(client) => client,
             Err(error) => {
-                if !silent {
+                if !startup {
                     self.updates.error = Some(error);
                     cx.notify();
                 }
@@ -159,7 +181,14 @@ impl RuskerApp {
         };
         let channel = self.updates.channel;
         self.updates.operation = Some(UpdateOperation::Check);
-        let handle = runtime.spawn(async move { service.check(channel).await });
+        let handle = runtime.spawn(async move {
+            if startup {
+                // Nothing can be downloading yet, so installers and partial
+                // downloads left by earlier runs are safe to remove.
+                let _ = tokio::task::spawn_blocking(clean_update_cache).await;
+            }
+            service.check(channel).await
+        });
         self.updates.worker = Some(handle.abort_handle());
         self.updates.task = Some(cx.spawn(async move |this, cx| {
             let result = handle.await;
@@ -168,24 +197,36 @@ impl RuskerApp {
                 this.updates.worker = None;
                 match result {
                     Ok(Ok(Some(update))) => {
+                        // Keep a verified download unless a different release replaced it.
+                        let same_release = this
+                            .updates
+                            .available
+                            .as_ref()
+                            .is_some_and(|current| current.version == update.version);
+                        if !same_release {
+                            this.updates.downloaded = None;
+                        }
                         this.updates.available = Some(update);
                         this.updates.checked = true;
                         this.updates.error = None;
-                        this.open_update_dialog_deferred(cx);
+                        if !startup {
+                            this.open_update_dialog_deferred(cx);
+                        }
                     }
                     Ok(Ok(None)) => {
-                        if !silent {
+                        if !startup {
                             this.updates.available = None;
+                            this.updates.downloaded = None;
                             this.updates.checked = true;
                         }
                     }
                     Ok(Err(error)) => {
-                        if !silent {
+                        if !startup {
                             this.updates.error = Some(error.to_string());
                         }
                     }
                     Err(error) => {
-                        if !silent {
+                        if !startup {
                             this.updates.error = Some(error.to_string());
                         }
                     }
@@ -196,8 +237,36 @@ impl RuskerApp {
         cx.notify();
     }
 
+    fn switch_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        // A pending installer would silently be thrown away; the control is
+        // disabled then, this guards against stale clicks.
+        if self.updates.operation.is_some()
+            || self.updates.installing
+            || self.updates.downloaded.is_some()
+        {
+            return;
+        }
+        self.updates.channel = channel;
+        self.updates.available = None;
+        self.updates.checked = false;
+        self.updates.error = None;
+        if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            self.check_for_updates(false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn primary_update_action(&mut self, cx: &mut Context<Self>) {
+        if self.updates.downloaded.is_some() {
+            self.install_downloaded_update(cx);
+        } else {
+            self.download_update(cx);
+        }
+    }
+
     fn download_update(&mut self, cx: &mut Context<Self>) {
-        if self.updates.operation.is_some() {
+        if self.updates.operation.is_some() || self.updates.installing {
             return;
         }
         let Some(update) = self.updates.available.clone() else {
@@ -206,7 +275,6 @@ impl RuskerApp {
         let version = update.version.clone();
         self.updates.error = None;
         self.updates.downloaded = None;
-        self.updates.saved_path = None;
         let (runtime, service) = match self.updates.client() {
             Ok(client) => client,
             Err(error) => {
@@ -216,8 +284,8 @@ impl RuskerApp {
             }
         };
         self.updates.progress = DownloadProgress {
-            downloaded_bytes: 0,
             total_bytes: update.size,
+            ..DownloadProgress::default()
         };
         self.updates.operation = Some(UpdateOperation::Download);
         let (sender, mut receiver) = tokio::sync::watch::channel(self.updates.progress);
@@ -244,9 +312,8 @@ impl RuskerApp {
                 this.updates.operation = None;
                 this.updates.worker = None;
                 let in_background = !this.updates.dialog_open;
-                match result {
+                let error = match result {
                     Ok(Ok(downloaded)) => {
-                        this.updates.progress.downloaded_bytes = this.updates.progress.total_bytes;
                         this.updates.downloaded = Some(Arc::new(downloaded));
                         if in_background {
                             this.notify_success(
@@ -254,27 +321,19 @@ impl RuskerApp {
                                 cx,
                             );
                         }
+                        None
                     }
-                    Ok(Err(error)) => {
-                        let message = error.to_string();
-                        this.updates.error = Some(message.clone());
-                        if in_background {
-                            this.notify_error(
-                                t!("updates.failed", error = message).into_owned(),
-                                cx,
-                            );
-                        }
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(message) = error {
+                    if in_background {
+                        this.notify_error(
+                            t!("updates.failed", error = message.clone()).into_owned(),
+                            cx,
+                        );
                     }
-                    Err(error) => {
-                        let message = error.to_string();
-                        this.updates.error = Some(message.clone());
-                        if in_background {
-                            this.notify_error(
-                                t!("updates.failed", error = message).into_owned(),
-                                cx,
-                            );
-                        }
-                    }
+                    this.updates.error = Some(message);
                 }
                 cx.notify();
             });
@@ -283,7 +342,7 @@ impl RuskerApp {
     }
 
     fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
-        if self.updates.operation != Some(UpdateOperation::Download) {
+        if !self.updates.downloading() {
             return;
         }
         if let Some(worker) = self.updates.worker.take() {
@@ -295,65 +354,42 @@ impl RuskerApp {
         cx.notify();
     }
 
-    fn save_downloaded_update(&mut self, cx: &mut Context<Self>) {
+    /// Launches the verified installer and quits so it can replace the app's
+    /// files; the installer itself refuses to run while Rusker is open.
+    fn install_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        if self.updates.installing || self.updates.operation.is_some() {
+            return;
+        }
         let Some(downloaded) = self.updates.downloaded.clone() else {
             return;
         };
-        let Some(runtime) = self.updates.runtime.clone() else {
+        if self.desktop_import_running() {
+            self.updates.error = Some(t!("updates.install_blocked").into_owned());
+            cx.notify();
             return;
-        };
-        let directory = directories::UserDirs::new()
-            .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
-            .unwrap_or_else(std::env::temp_dir);
-        let name = downloaded
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        let receiver = cx.prompt_for_new_path(&directory, name.as_deref());
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = receiver.await else {
-                return;
-            };
-            let destination = path.clone();
-            // Hold the verified source alive even if another check starts.
-            // Copy to a sibling temporary file before replacing the destination.
-            let result = runtime
-                .spawn_blocking(move || -> Result<(), String> {
-                    use std::io::Write as _;
-                    if destination.parent() == downloaded.path.parent() {
-                        return Err(t!("updates.save_elsewhere").into_owned());
-                    }
-                    let parent = destination.parent().ok_or("Invalid destination")?;
-                    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-                        .map_err(|error| error.to_string())?;
-                    let mut source =
-                        std::fs::File::open(&downloaded.path).map_err(|error| error.to_string())?;
-                    std::io::copy(&mut source, temporary.as_file_mut())
-                        .map_err(|error| error.to_string())?;
-                    temporary.flush().map_err(|error| error.to_string())?;
-                    temporary
-                        .as_file()
-                        .sync_all()
-                        .map_err(|error| error.to_string())?;
-                    temporary
-                        .persist(&destination)
-                        .map_err(|error| error.to_string())?;
-                    Ok(())
-                })
-                .await;
-            _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Ok(())) => {
-                        cx.reveal_path(&path);
-                        this.updates.saved_path = Some(path);
-                    }
-                    Ok(Err(error)) => this.updates.error = Some(error),
-                    Err(error) => this.updates.error = Some(error.to_string()),
-                }
+        }
+        self.updates.error = None;
+        // Quitting drops the TempDir, and Windows cannot delete a running
+        // installer, so move it out first; the next start cleans it up.
+        let path = match downloaded.take_for_launch() {
+            Ok(path) => path,
+            Err(error) => {
+                self.updates.error = Some(error.to_string());
                 cx.notify();
-            });
-        })
-        .detach();
+                return;
+            }
+        };
+        if let Err(error) = std::process::Command::new(&path).spawn() {
+            // The installer was moved out of its directory and is no longer
+            // tracked; a fresh download is the safe way to retry.
+            self.updates.downloaded = None;
+            self.updates.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.updates.installing = true;
+        cx.notify();
+        self.request_quit(cx);
     }
 
     fn open_update_dialog_deferred(&mut self, cx: &mut Context<Self>) {
@@ -381,21 +417,20 @@ impl RuskerApp {
             let Some(entity) = weak.upgrade() else {
                 return dialog;
             };
-            let (available, downloading, progress, downloaded_path, saved_path, error) = {
-                let app = entity.read(cx);
+            let (available, downloading, downloaded_path, error, primary_label, primary_enabled) = {
+                let state = &entity.read(cx).updates;
                 (
-                    app.updates.available.clone(),
-                    app.updates.operation == Some(UpdateOperation::Download),
-                    app.updates.progress,
-                    app.updates.downloaded.as_ref().map(|d| d.path.clone()),
-                    app.updates.saved_path.clone(),
-                    app.updates.error.clone(),
+                    state.available.clone(),
+                    state.downloading(),
+                    state.downloaded.as_ref().map(|d| d.path.clone()),
+                    state.error.clone(),
+                    state.primary_label(),
+                    state.primary_enabled(),
                 )
             };
             let Some(update) = available else {
                 return dialog;
             };
-            let (fraction, percent) = download_percentage(progress);
             let title = if downloaded_path.is_some() {
                 t!("updates.dialog.ready_title").into_owned()
             } else if downloading {
@@ -457,56 +492,28 @@ impl RuskerApp {
                                 rusker_desktop::format::format_bytes(update.size)
                             ),
                             cx,
-                        )),
+                        ))
+                        .child(
+                            div()
+                                .id("update-release-notes")
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .p_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(cx.theme().background)
+                                .text_sm()
+                                .when(has_notes, |this| {
+                                    this.text_color(cx.theme().foreground).child(notes)
+                                })
+                                .when(!has_notes, |this| {
+                                    this.child(muted(t!("updates.dialog.no_notes"), cx))
+                                }),
+                        ),
                 )
-                .child(
-                    div()
-                        .id("update-release-notes")
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .text_sm()
-                        .when(has_notes, |this| {
-                            this.text_color(cx.theme().foreground).child(notes)
-                        })
-                        .when(!has_notes, |this| {
-                            this.child(muted(t!("updates.dialog.no_notes"), cx))
-                        }),
-                )
-                .when(downloading, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(progress_bar(fraction, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} / {}",
-                                        rusker_desktop::format::format_bytes(
-                                            progress.downloaded_bytes
-                                        ),
-                                        rusker_desktop::format::format_bytes(progress.total_bytes),
-                                    ))
-                                    .child(format!("{percent}%")),
-                            )
-                            .child(muted(t!("updates.dialog.background_hint"), cx)),
-                    )
-                })
                 .when(downloaded_path.is_some(), |this| {
                     this.child(muted(t!("updates.downloaded"), cx))
-                })
-                .when_some(saved_path.as_ref(), |this, path| {
-                    this.child(muted(t!("updates.saved", path = path.display()), cx))
                 })
                 .when_some(error.as_ref(), |this, error| {
                     this.child(
@@ -517,138 +524,77 @@ impl RuskerApp {
                     )
                 });
 
-            let footer = if downloading {
-                let cancel_entity = weak.clone();
-                let bg_entity = weak.clone();
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        button("dialog-cancel-update-download")
-                            .label(t!("updates.cancel").into_owned())
-                            .outline()
-                            .on_click(move |_, _, cx| {
-                                if let Some(entity) = cancel_entity.upgrade() {
-                                    entity.update(cx, |this, cx| this.cancel_update_download(cx));
-                                }
-                            }),
-                    )
-                    .child(
-                        button("dialog-continue-background")
-                            .label(t!("updates.dialog.continue_background").into_owned())
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                if let Some(entity) = bg_entity.upgrade() {
-                                    entity.update(cx, |this, _| this.updates.dialog_open = false);
-                                }
-                                window.close_dialog(cx);
-                            }),
-                    )
-            } else if let Some(path) = downloaded_path {
-                let save_entity = weak.clone();
-                let close_entity = weak.clone();
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button("dialog-reveal-update")
-                                    .label(t!("updates.reveal").into_owned())
-                                    .outline()
-                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                            )
-                            .child(
-                                button("dialog-close-update")
-                                    .label(t!("updates.dialog.close").into_owned())
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(entity) = close_entity.upgrade() {
-                                            entity.update(cx, |this, _| {
-                                                this.updates.dialog_open = false;
-                                            });
-                                        }
-                                        window.close_dialog(cx);
-                                    }),
-                            ),
-                    )
-                    .child(
-                        button("dialog-save-update")
-                            .label(t!("updates.save").into_owned())
-                            .primary()
-                            .on_click(move |_, _, cx| {
-                                if let Some(entity) = save_entity.upgrade() {
-                                    entity.update(cx, |this, cx| this.save_downloaded_update(cx));
-                                }
-                            }),
-                    )
+            let primary_entity = weak.clone();
+            let primary = button("dialog-primary-update")
+                .label(primary_label)
+                .primary()
+                .disabled(!primary_enabled)
+                .on_click(move |_, _, cx| {
+                    if let Some(entity) = primary_entity.upgrade() {
+                        entity.update(cx, |this, cx| this.primary_update_action(cx));
+                    }
+                });
+
+            // Closing never stops a download, so every state offers a way out
+            // next to the state-specific secondary action.
+            let close_entity = weak.clone();
+            let close_label = if downloading {
+                t!("updates.dialog.continue_background")
+            } else if downloaded_path.is_some() {
+                t!("updates.dialog.close")
             } else {
-                let later_entity = weak.clone();
-                let bg_download_entity = weak.clone();
-                let download_entity = weak.clone();
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        button("dialog-release-notes")
-                            .label(t!("updates.release_notes").into_owned())
-                            .outline()
-                            .on_click(move |_, _, cx| cx.open_url(&release_url)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button("dialog-update-later")
-                                    .label(t!("updates.dialog.later").into_owned())
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(entity) = later_entity.upgrade() {
-                                            entity.update(cx, |this, _| {
-                                                this.updates.dialog_open = false;
-                                            });
-                                        }
-                                        window.close_dialog(cx);
-                                    }),
-                            )
-                            .child(
-                                button("dialog-download-background")
-                                    .label(t!("updates.dialog.download_background").into_owned())
-                                    .outline()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(entity) = bg_download_entity.upgrade() {
-                                            entity.update(cx, |this, cx| {
-                                                this.updates.dialog_open = false;
-                                                this.download_update(cx);
-                                            });
-                                        }
-                                        window.close_dialog(cx);
-                                    }),
-                            )
-                            .child(
-                                button("dialog-download-update")
-                                    .label(t!("updates.download").into_owned())
-                                    .primary()
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(entity) = download_entity.upgrade() {
-                                            entity.update(cx, |this, cx| this.download_update(cx));
-                                        }
-                                    }),
-                            ),
-                    )
+                t!("updates.dialog.later")
             };
+            let close = button("dialog-close-update")
+                .label(close_label.into_owned())
+                .outline()
+                .on_click(move |_, window, cx| {
+                    if let Some(entity) = close_entity.upgrade() {
+                        entity.update(cx, |this, _| this.updates.dialog_open = false);
+                    }
+                    window.close_dialog(cx);
+                });
+            let secondary = if downloading {
+                let cancel_entity = weak.clone();
+                Some(
+                    button("dialog-cancel-update-download")
+                        .label(t!("updates.cancel").into_owned())
+                        .outline()
+                        .on_click(move |_, _, cx| {
+                            if let Some(entity) = cancel_entity.upgrade() {
+                                entity.update(cx, |this, cx| this.cancel_update_download(cx));
+                            }
+                        }),
+                )
+            } else {
+                downloaded_path.map(|path| {
+                    button("dialog-reveal-update")
+                        .label(t!("updates.reveal").into_owned())
+                        .outline()
+                        .on_click(move |_, _, cx| cx.reveal_path(&path))
+                })
+            };
+
+            let footer = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    button("dialog-release-notes")
+                        .label(t!("updates.release_notes").into_owned())
+                        .outline()
+                        .on_click(move |_, _, cx| cx.open_url(&release_url)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .children(secondary)
+                        .child(close)
+                        .child(primary),
+                );
 
             dialog
                 .title(title)
@@ -668,21 +614,20 @@ impl RuskerApp {
     }
 
     /// Compact app-bar entry shown whenever an update is available, downloading
-    /// in the background (with live percentage fill), or verified and ready.
+    /// in the background, or verified and ready.
     pub(super) fn render_app_bar_update_button(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let state = &self.updates;
         let update = state.available.as_ref()?;
-        let downloading = state.operation == Some(UpdateOperation::Download);
+        let downloading = state.downloading();
         let ready = state.downloaded.is_some();
-        let (fraction, percent) = download_percentage(state.progress);
 
         let (icon, label, tooltip_text) = if downloading {
             (
                 IconName::ArrowDown,
-                format!("{percent}%"),
+                progress_label(state.progress),
                 t!(
                     "updates.tooltip.downloading",
                     version = update.version,
@@ -729,17 +674,6 @@ impl RuskerApp {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(gpui_kit::white().opacity(0.28)))
-                .when(downloading, |this| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left_0()
-                            .w(relative(fraction))
-                            .bg(gpui_kit::white().opacity(0.24)),
-                    )
-                })
                 .child(
                     div()
                         .relative()
@@ -759,9 +693,8 @@ impl RuskerApp {
     pub(super) fn render_update_settings(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.updates;
         let supported = cfg!(all(target_os = "windows", target_arch = "x86_64"));
-        let busy = state.operation.is_some();
-        let downloading = state.operation == Some(UpdateOperation::Download);
-        let (fraction, percent) = download_percentage(state.progress);
+        let busy = state.operation.is_some() || state.installing;
+        let channel_locked = state.downloaded.is_some();
 
         div()
             .flex()
@@ -787,18 +720,11 @@ impl RuskerApp {
                         );
                         let control = button(id)
                             .label(label.into_owned())
-                            .disabled(busy)
+                            .disabled(busy || channel_locked)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.updates.operation.is_some() {
-                                    return;
+                                if !selected {
+                                    this.switch_update_channel(channel, cx);
                                 }
-                                this.updates.channel = channel;
-                                this.updates.available = None;
-                                this.updates.downloaded = None;
-                                this.updates.saved_path = None;
-                                this.updates.checked = false;
-                                this.updates.error = None;
-                                cx.notify();
                             }));
                         if selected {
                             control.primary()
@@ -808,7 +734,14 @@ impl RuskerApp {
                     }),
                 ),
             )
-            .child(muted(t!("updates.channel_hint"), cx))
+            .child(muted(
+                if channel_locked {
+                    t!("updates.channel_locked")
+                } else {
+                    t!("updates.channel_hint")
+                },
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -842,18 +775,11 @@ impl RuskerApp {
                 this.child(muted(t!("updates.up_to_date"), cx))
             })
             .when_some(state.available.as_ref(), |this, update| {
-                let release_url = update.release_url.clone();
+                let downloading = state.downloading();
+                let downloaded_path = state.downloaded.as_ref().map(|d| d.path.clone());
                 this.child(detail_row(
                     t!("updates.available_version"),
-                    &update.version,
-                    cx,
-                ))
-                .child(muted(
-                    format!(
-                        "{} · {}",
-                        update.asset_name,
-                        rusker_desktop::format::format_bytes(update.size)
-                    ),
+                    format!("v{}", update.version),
                     cx,
                 ))
                 .child(
@@ -861,19 +787,17 @@ impl RuskerApp {
                         .flex()
                         .flex_wrap()
                         .gap_2()
+                        .child(
+                            button("primary-update")
+                                .label(state.primary_label())
+                                .primary()
+                                .disabled(!state.primary_enabled())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.primary_update_action(cx);
+                                })),
+                        )
                         .when(downloading, |row| {
                             row.child(
-                                button("download-update-progress")
-                                    .label(
-                                        t!("updates.downloading_percent", percent = percent)
-                                            .into_owned(),
-                                    )
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_update_dialog(window, cx);
-                                    })),
-                            )
-                            .child(
                                 button("cancel-update-download")
                                     .label(t!("updates.cancel").into_owned())
                                     .outline()
@@ -882,66 +806,16 @@ impl RuskerApp {
                                     })),
                             )
                         })
-                        .when(!downloading && state.downloaded.is_none(), |row| {
+                        .when_some(downloaded_path, |row, path| {
                             row.child(
-                                button("download-update")
-                                    .label(t!("updates.download").into_owned())
-                                    .primary()
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.download_update(cx);
-                                    })),
-                            )
-                            .child(
-                                button("view-update-dialog")
-                                    .label(t!("updates.view_details").into_owned())
+                                button("reveal-update")
+                                    .label(t!("updates.reveal").into_owned())
                                     .outline()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_update_dialog(window, cx);
-                                    })),
+                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
                             )
                         })
                         .child(
-                            button("release-notes")
-                                .label(t!("updates.release_notes").into_owned())
-                                .outline()
-                                .on_click(move |_, _, cx| cx.open_url(&release_url)),
-                        ),
-                )
-            })
-            .when(downloading, |this| {
-                this.child(progress_bar(fraction, cx)).child(muted(
-                    t!(
-                        "updates.progress",
-                        downloaded =
-                            rusker_desktop::format::format_bytes(state.progress.downloaded_bytes),
-                        total = rusker_desktop::format::format_bytes(state.progress.total_bytes)
-                    ),
-                    cx,
-                ))
-            })
-            .when_some(state.downloaded.as_ref(), |this, downloaded| {
-                let path = downloaded.path.clone();
-                this.child(muted(t!("updates.downloaded"), cx)).child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            button("save-update")
-                                .label(t!("updates.save").into_owned())
-                                .primary()
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.save_downloaded_update(cx)),
-                                ),
-                        )
-                        .child(
-                            button("reveal-update")
-                                .label(t!("updates.reveal").into_owned())
-                                .outline()
-                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                        )
-                        .child(
-                            button("view-ready-update-dialog")
+                            button("view-update-dialog")
                                 .label(t!("updates.view_details").into_owned())
                                 .outline()
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -949,9 +823,9 @@ impl RuskerApp {
                                 })),
                         ),
                 )
-            })
-            .when_some(state.saved_path.as_ref(), |this, path| {
-                this.child(muted(t!("updates.saved", path = path.display()), cx))
+                .when(state.downloaded.is_some(), |this| {
+                    this.child(muted(t!("updates.downloaded"), cx))
+                })
             })
             .when_some(state.error.as_ref(), |this, error| {
                 this.child(muted(t!("updates.failed", error = error), cx))
@@ -963,43 +837,21 @@ impl RuskerApp {
 mod tests {
     use super::*;
 
+    fn progress(downloaded_bytes: u64, total_bytes: u64) -> DownloadProgress {
+        DownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+            ..DownloadProgress::default()
+        }
+    }
+
     #[test]
     fn download_percentage_handles_boundaries_and_caps_incomplete_at_99() {
-        assert_eq!(
-            download_percentage(DownloadProgress {
-                downloaded_bytes: 0,
-                total_bytes: 0,
-            }),
-            (0.0, 0)
-        );
-        assert_eq!(
-            download_percentage(DownloadProgress {
-                downloaded_bytes: 0,
-                total_bytes: 1000,
-            }),
-            (0.0, 0)
-        );
-        assert_eq!(
-            download_percentage(DownloadProgress {
-                downloaded_bytes: 500,
-                total_bytes: 1000,
-            }),
-            (0.5, 50)
-        );
+        assert_eq!(download_percentage(progress(0, 0)), 0);
+        assert_eq!(download_percentage(progress(0, 1000)), 0);
+        assert_eq!(download_percentage(progress(500, 1000)), 50);
         // Almost done but not yet all bytes received: stay at 99% until total_bytes arrives.
-        assert_eq!(
-            download_percentage(DownloadProgress {
-                downloaded_bytes: 999,
-                total_bytes: 1000,
-            }),
-            (0.999, 99)
-        );
-        assert_eq!(
-            download_percentage(DownloadProgress {
-                downloaded_bytes: 1000,
-                total_bytes: 1000,
-            }),
-            (1.0, 100)
-        );
+        assert_eq!(download_percentage(progress(999, 1000)), 99);
+        assert_eq!(download_percentage(progress(1000, 1000)), 100);
     }
 }

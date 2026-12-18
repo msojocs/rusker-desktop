@@ -2,7 +2,8 @@
 //!
 //! Call these async methods on the application's existing Tokio runtime. Keep
 //! `DownloadedUpdate` alive for as long as its installer path is needed. This
-//! module never executes the downloaded file.
+//! module never executes the downloaded file; the UI does, after moving it out
+//! of its private directory with [`DownloadedUpdate::take_for_launch`].
 
 use std::{
     cmp::Ordering,
@@ -148,12 +149,65 @@ pub struct ReleaseUpdate {
 pub struct DownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+    /// A fallback mirror is in use; byte progress restarted from zero.
+    pub mirror: bool,
+    /// Every byte has arrived and the file is being verified and synced.
+    pub verifying: bool,
 }
 
 #[derive(Debug)]
 pub struct DownloadedUpdate {
     pub path: PathBuf,
     _directory: TempDir,
+}
+
+impl DownloadedUpdate {
+    /// Moves the verified installer next to its private directory, so the
+    /// file survives this process exiting (which drops the directory) while
+    /// the installer is still running. Returns the new path; the file is
+    /// removed by [`clean_update_cache`] on a later start.
+    pub fn take_for_launch(&self) -> std::io::Result<PathBuf> {
+        let parent = self
+            ._directory
+            .path()
+            .parent()
+            .ok_or_else(|| std::io::Error::other("update cache has no parent directory"))?;
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("installer path has no file name"))?;
+        let destination = parent.join(name);
+        if destination.exists() {
+            std::fs::remove_file(&destination)?;
+        }
+        std::fs::rename(&self.path, &destination)?;
+        Ok(destination)
+    }
+}
+
+fn update_cache_dir() -> Option<PathBuf> {
+    ProjectDirs::from("dev", "Rusker", "Rusker Desktop")
+        .map(|directories| directories.cache_dir().join("updates"))
+}
+
+/// Removes installers and abandoned download directories that earlier runs
+/// left in the update cache. Call once at startup, before any download.
+/// Entries still in use, such as a running installer, are skipped.
+pub fn clean_update_cache() {
+    let Some(cache) = update_cache_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&cache) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let _ = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -293,9 +347,7 @@ impl UpdateService {
             ));
         }
 
-        let directories = ProjectDirs::from("dev", "Rusker", "Rusker Desktop")
-            .ok_or(UpdateError::CacheUnavailable)?;
-        let cache = directories.cache_dir().join("updates");
+        let cache = update_cache_dir().ok_or(UpdateError::CacheUnavailable)?;
         tokio::fs::create_dir_all(&cache).await?;
         let directory = tempfile::Builder::new()
             .prefix("download-")
@@ -372,10 +424,12 @@ async fn download_with_fallback(
     config: MultipartConfig,
 ) -> Result<(), UpdateError> {
     let mut last_error = None;
-    for (client, url, redirect_scope) in candidates {
+    for (index, (client, url, redirect_scope)) in candidates.iter().enumerate() {
         progress.send_replace(DownloadProgress {
             downloaded_bytes: 0,
             total_bytes: expected_size,
+            mirror: index > 0,
+            verifying: false,
         });
         match download_asset_to_file(
             client,
@@ -776,9 +830,9 @@ async fn stream_full_response(
         }
         file.write_all(&chunk).await?;
         hash.update(&chunk);
-        progress.send_replace(DownloadProgress {
-            downloaded_bytes: downloaded,
-            total_bytes: expected_size,
+        progress.send_modify(|progress| {
+            progress.downloaded_bytes = downloaded;
+            progress.total_bytes = expected_size;
         });
     }
     if downloaded != expected_size {
@@ -787,6 +841,7 @@ async fn stream_full_response(
             actual: downloaded,
         });
     }
+    progress.send_modify(|progress| progress.verifying = true);
     let actual_hash: [u8; 32] = hash.finalize().into();
     if actual_hash != expected_hash {
         return Err(UpdateError::ChecksumMismatch);
@@ -900,6 +955,7 @@ async fn download_multipart(
         });
     }
 
+    progress.send_modify(|progress| progress.verifying = true);
     verify_and_sync_file(partial_path.to_path_buf(), expected_size, expected_hash).await
 }
 
@@ -1082,9 +1138,11 @@ async fn stream_chunk_into_file(
             .downloaded
             .fetch_add(bytes.len() as u64, AtomicOrdering::Relaxed)
             .saturating_add(bytes.len() as u64);
-        shared.progress.send_replace(DownloadProgress {
-            downloaded_bytes: total_done.min(shared.expected_size),
-            total_bytes: shared.expected_size,
+        let done = total_done.min(shared.expected_size);
+        let total = shared.expected_size;
+        shared.progress.send_modify(|progress| {
+            progress.downloaded_bytes = done;
+            progress.total_bytes = total;
         });
     }
 
@@ -1106,9 +1164,11 @@ fn rollback_progress(shared: &MultipartShared, written: u64) {
         .downloaded
         .fetch_sub(written, AtomicOrdering::Relaxed);
     let current = previous.saturating_sub(written);
-    shared.progress.send_replace(DownloadProgress {
-        downloaded_bytes: current.min(shared.expected_size),
-        total_bytes: shared.expected_size,
+    let current = current.min(shared.expected_size);
+    let total = shared.expected_size;
+    shared.progress.send_modify(|progress| {
+        progress.downloaded_bytes = current;
+        progress.total_bytes = total;
     });
 }
 
@@ -1695,6 +1755,27 @@ mod tests {
     }
 
     #[test]
+    fn take_for_launch_moves_installer_out_of_the_private_directory() {
+        let cache = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(cache.path()).unwrap();
+        let root = directory.path().to_owned();
+        let path = root.join("installer.exe");
+        std::fs::write(&path, b"verified installer").unwrap();
+        // A stale installer from an earlier run is replaced.
+        std::fs::write(cache.path().join("installer.exe"), b"old").unwrap();
+        let downloaded = DownloadedUpdate {
+            path,
+            _directory: directory,
+        };
+        let launched = downloaded.take_for_launch().unwrap();
+        assert_eq!(launched, cache.path().join("installer.exe"));
+        assert_eq!(std::fs::read(&launched).unwrap(), b"verified installer");
+        drop(downloaded);
+        assert!(!root.exists());
+        assert!(launched.exists());
+    }
+
+    #[test]
     fn plan_chunks_splits_large_files_without_gaps_or_overlaps() {
         assert!(plan_chunks(0, MultipartConfig::PRODUCTION).is_empty());
 
@@ -1948,6 +2029,8 @@ mod tests {
             DownloadProgress {
                 downloaded_bytes: payload.len() as u64,
                 total_bytes: payload.len() as u64,
+                mirror: false,
+                verifying: true,
             }
         );
         server.abort();
