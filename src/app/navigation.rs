@@ -9,12 +9,14 @@ pub(super) enum ContainerPage {
     ComposeProject(String),
     ComposeConfig(String),
     Container(String),
+    /// Importing containers from Docker Desktop / Rancher Desktop.
+    Import,
 }
 
 impl ContainerPage {
     fn exists(&self, containers: &[ContainerSummary]) -> bool {
         match self {
-            Self::List => true,
+            Self::List | Self::Import => true,
             Self::ComposeProject(project) | Self::ComposeConfig(project) => containers
                 .iter()
                 .any(|container| container.compose_project.as_ref() == Some(project)),
@@ -181,6 +183,18 @@ mod tests {
             ..Default::default()
         }]));
         assert!(navigation.parent_project().is_none());
+        navigation.back();
+        assert_eq!(navigation.current(), &ContainerPage::List);
+    }
+
+    #[test]
+    fn import_page_survives_snapshot_changes_and_returns_to_list() {
+        let mut navigation = ContainerNavigation::default();
+        navigation.push(ContainerPage::Import);
+        // Importing changes the container set; the page must stay open.
+        assert!(!navigation.reconcile(&[]));
+        assert!(!navigation.reconcile(&[service("web")]));
+        assert_eq!(navigation.current(), &ContainerPage::Import);
         navigation.back();
         assert_eq!(navigation.current(), &ContainerPage::List);
     }

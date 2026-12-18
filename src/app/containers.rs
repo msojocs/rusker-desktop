@@ -7,7 +7,10 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum ContainerEmpty {
-    All,
+    /// No containers at all; `offer_import` adds the desktop import entry.
+    All {
+        offer_import: bool,
+    },
     Running,
     Filtered,
 }
@@ -169,7 +172,9 @@ impl ContainerTable {
             weak,
             rows: Rc::new(Vec::new()),
             now: 0,
-            empty: ContainerEmpty::All,
+            empty: ContainerEmpty::All {
+                offer_import: false,
+            },
         }
     }
 
@@ -657,7 +662,7 @@ impl TableDelegate for ContainerTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let (title, hint) = match self.empty {
-            ContainerEmpty::All => (
+            ContainerEmpty::All { .. } => (
                 t!("app.empty.no_containers"),
                 t!("app.empty.no_containers_hint"),
             ),
@@ -668,7 +673,32 @@ impl TableDelegate for ContainerTable {
                 (t!("app.empty.no_matches"), t!("app.empty.no_matches_hint"))
             }
         };
-        empty_state(title, hint, cx).into_any_element()
+        let offer_import = matches!(self.empty, ContainerEmpty::All { offer_import: true });
+        let weak = self.weak.clone();
+        empty_state(title, hint, cx)
+            .when(offer_import, |this| {
+                // First-run guide: existing Docker Desktop users can bring
+                // their containers over instead of starting from scratch.
+                this.child(
+                    div()
+                        .mt_4()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(muted(t!("desktop_import.guide.body"), cx))
+                        .child(
+                            button("empty-open-desktop-import")
+                                .outline()
+                                .icon(AssetIcon::Import)
+                                .label(t!("desktop_import.guide.action"))
+                                .on_click(move |_, _, cx| {
+                                    _ = weak.update(cx, |this, cx| this.open_desktop_import(cx));
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 }
 

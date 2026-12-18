@@ -43,7 +43,8 @@ gpui_kit::assets::icon_assets!(
         CircleQuestionMark,
         Trash,
         Link,
-        Waypoints
+        Waypoints,
+        Import
     ]
 );
 

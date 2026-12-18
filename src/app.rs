@@ -1144,7 +1144,7 @@ impl RuskerApp {
             }
             ContainerPage::ComposeProject(project) => self.load_compose_logs(&project, cx),
             ContainerPage::ComposeConfig(project) => self.open_compose_config(&project, cx),
-            ContainerPage::List => {}
+            ContainerPage::List | ContainerPage::Import => {}
         }
         cx.notify();
     }
@@ -1953,6 +1953,48 @@ impl RuskerApp {
             })
     }
 
+    /// First-run state where pointing at desktop import helps: Windows, a
+    /// connected engine, and no containers yet.
+    fn offers_desktop_import(&self) -> bool {
+        cfg!(windows) && self.connected && self.snapshot.containers.is_empty()
+    }
+
+    /// Overview card leading existing Docker Desktop users to the import page.
+    fn render_import_guide(&self, cx: &mut Context<Self>) -> Div {
+        outlined_panel(cx)
+            .p_5()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                Icon::new(AssetIcon::Import)
+                    .size(px(32.))
+                    .text_color(brand_color(cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child(t!("desktop_import.guide.title")),
+                    )
+                    .child(muted(t!("desktop_import.guide.body"), cx)),
+            )
+            .child(
+                button("overview-open-desktop-import")
+                    .pointer(true)
+                    .primary()
+                    .label(t!("desktop_import.guide.action"))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_desktop_import(cx))),
+            )
+    }
+
     fn render_overview(&self, cx: &mut Context<Self>) -> Div {
         let engine = &self.snapshot.engine;
         div().flex_1().min_h_0().child(
@@ -2015,6 +2057,9 @@ impl RuskerApp {
                                     cx,
                                 )),
                         )
+                        .when(self.offers_desktop_import(), |this| {
+                            this.child(self.render_import_guide(cx))
+                        })
                         .child(
                             outlined_panel(cx)
                                 .p_5()
@@ -2042,6 +2087,9 @@ impl RuskerApp {
     }
 
     fn render_containers(&self, cx: &mut Context<Self>) -> Div {
+        if *self.container_navigation.current() == ContainerPage::Import {
+            return self.render_desktop_import_page(cx);
+        }
         if let Some(project) = self.container_navigation.compose_project() {
             let containers: Vec<ContainerSummary> = self
                 .snapshot
@@ -2149,6 +2197,16 @@ impl RuskerApp {
                     .disabled(self.loading || busy)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
+            .when(cfg!(windows), |this| {
+                this.child(
+                    button("open-desktop-import")
+                        .pointer(true)
+                        .outline()
+                        .icon(AssetIcon::Import)
+                        .label(t!("desktop_import.action.open"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_desktop_import(cx))),
+                )
+            })
             .child(
                 button("open-create-container")
                     .pointer(true)
@@ -2226,7 +2284,9 @@ impl RuskerApp {
             });
 
         let empty = if all_containers.is_empty() {
-            ContainerEmpty::All
+            ContainerEmpty::All {
+                offer_import: cfg!(windows),
+            }
         } else if self.containers_running_only && running == 0 {
             ContainerEmpty::Running
         } else {

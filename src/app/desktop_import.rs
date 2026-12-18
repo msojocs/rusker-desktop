@@ -1,5 +1,6 @@
-//! Session-only desktop engine source discovery and import UI. Import tasks
-//! have their own lifetime; `busy` keeps ordinary engine mutations out.
+//! Desktop engine source discovery and import, shown as a sub-page of the
+//! container section. Import tasks have their own lifetime; `busy` keeps
+//! ordinary engine mutations out.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,11 +8,14 @@ use std::{
 };
 
 use gpui_kit::{
+    assets::IconName as AssetIcon,
     base::{Disableable as _, StyledExt as _},
     component::{
+        breadcrumb::{Breadcrumb, BreadcrumbItem},
         button::{ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
-        ActiveTheme as _, IconName, WindowExt as _,
+        popover::Popover,
+        ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
     },
     div,
     prelude::FluentBuilder as _,
@@ -22,7 +26,9 @@ use rusker_desktop::engine::{
     DesktopContainer, DesktopImportProgress, DesktopImportReport, DesktopImportSource,
 };
 
-use super::{await_engine, callout, CalloutKind, Page, PointerCursor as _, RuskerApp};
+use super::{
+    await_engine, callout, CalloutKind, ContainerPage, Page, PointerCursor as _, RuskerApp,
+};
 use crate::ui::{button, confirmation_footer, muted};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +136,126 @@ impl DesktopImportState {
 }
 
 impl RuskerApp {
+    /// Open the import page from anywhere: the Containers page with the
+    /// import sub-page on top of the list, so "back" returns to the list.
+    pub(super) fn open_desktop_import(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Containers {
+            self.navigate(Page::Containers, cx);
+        } else {
+            // Leaving a detail page: drop its logs and tools first.
+            self.show_container_list(cx);
+        }
+        self.container_navigation.push(ContainerPage::Import);
+        cx.notify();
+    }
+
+    /// Import page: breadcrumb, header with the notes popover, then the
+    /// source picker and container list scrolling as one page.
+    pub(super) fn render_desktop_import_page(&self, cx: &mut Context<Self>) -> Div {
+        let weak = cx.weak_entity();
+        let help_open = self.desktop_import.help_open;
+        let help_weak = weak.clone();
+        let help_label = if help_open {
+            t!("desktop_import.help.hide")
+        } else {
+            t!("desktop_import.help.show")
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div().px_6().pt_4().child(
+                    Breadcrumb::new()
+                        .child(
+                            BreadcrumbItem::new(t!("app.page.containers").into_owned())
+                                .text_color(cx.theme().primary)
+                                .on_click(move |_, _, cx| {
+                                    _ = weak.update(cx, |this, cx| this.show_container_list(cx));
+                                }),
+                        )
+                        .child(BreadcrumbItem::new(
+                            t!("desktop_import.page.title").into_owned(),
+                        )),
+                ),
+            )
+            .child(
+                div()
+                    .px_6()
+                    .py_4()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        button("desktop-import-back")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip(t!("app.back_to_containers"))
+                            .on_click(cx.listener(|this, _, _, cx| this.show_container_list(cx))),
+                    )
+                    .child(
+                        Icon::new(AssetIcon::Import)
+                            .size(px(40.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_2xl()
+                                            .font_semibold()
+                                            .child(t!("desktop_import.page.title")),
+                                    )
+                                    .child(
+                                        Popover::new("desktop-import-help-popover")
+                                            .open(help_open)
+                                            .on_open_change(move |open, _, cx| {
+                                                _ = help_weak.update(cx, |this, cx| {
+                                                    this.desktop_import.help_open = *open;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .trigger(
+                                                button("desktop-import-help")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(AssetIcon::CircleQuestionMark)
+                                                    .tooltip(help_label.clone())
+                                                    .accessibility_label(help_label.into_owned()),
+                                            )
+                                            .when(help_open, |this| {
+                                                this.child(self.render_desktop_import_help(cx))
+                                            }),
+                                    ),
+                            )
+                            .child(muted(t!("desktop_import.page.subtitle"), cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("desktop-import-page")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_6()
+                    .pb_6()
+                    .child(self.render_desktop_import(cx)),
+            )
+    }
+
     fn select_desktop_source(&mut self, source: DesktopImportSource, cx: &mut Context<Self>) {
         if self.desktop_import_conflict() || self.desktop_import.source == source {
             return;
@@ -568,7 +694,10 @@ impl RuskerApp {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     _ = go_containers.update(cx, |this, cx| {
-                                        this.navigate(Page::Containers, cx);
+                                        if this.page != Page::Containers {
+                                            this.navigate(Page::Containers, cx);
+                                        }
+                                        this.show_container_list(cx);
                                     });
                                 }),
                         )
@@ -621,6 +750,25 @@ impl RuskerApp {
 
     /// Import notes shown in the question-mark popover next to the section title.
     pub(super) fn render_desktop_import_help(&self, cx: &gpui_kit::App) -> gpui_kit::Stateful<Div> {
+        // Each section's items are one translation, one bullet per line.
+        let section = |title: &str, items: &str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(!title.is_empty(), |this| {
+                    this.child(div().text_sm().font_semibold().child(title.to_owned()))
+                })
+                .children(items.lines().map(|item| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("•")
+                        .child(div().flex_1().min_w_0().child(item.to_owned()))
+                }))
+        };
         div()
             .id("desktop-import-help-content")
             .w(px(480.))
@@ -628,13 +776,30 @@ impl RuskerApp {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(muted(t!("desktop_import.intro"), cx))
+            .gap_4()
+            .child(muted(t!("desktop_import.help.intro"), cx))
+            .child(section(
+                &t!("desktop_import.help.prepare.title"),
+                &t!("desktop_import.help.prepare.items"),
+            ))
+            .child(section(
+                &t!("desktop_import.help.copied.title"),
+                &t!("desktop_import.help.copied.items"),
+            ))
+            // The one point that can cost data: both copies share bind mounts.
             .child(callout(
                 CalloutKind::Warning,
-                t!("desktop_import.callout.title"),
-                muted(t!("desktop_import.callout.body"), cx),
+                t!("desktop_import.help.not_copied.title"),
+                section("", &t!("desktop_import.help.not_copied.items")),
                 cx,
+            ))
+            .child(section(
+                &t!("desktop_import.help.blocked.title"),
+                &t!("desktop_import.help.blocked.items"),
+            ))
+            .child(section(
+                &t!("desktop_import.help.failure.title"),
+                &t!("desktop_import.help.failure.items"),
             ))
     }
 
@@ -741,10 +906,7 @@ impl RuskerApp {
                                 });
                             }
                         }))
-                    // Stop bubbling outside the viewport, after its native scroll handler ran.
-                    .child(div().on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(div().id("desktop-source-containers").max_h(px(360.)).overflow_y_scroll()
-                        .flex().flex_col().gap_3()
+                    .child(div().flex().flex_col().gap_3()
                         .children(groups.iter().map(|group| {
                             let group_blocked = !desktop_group_importable(group, &blocked);
                             let disabled = group_blocked || busy;
@@ -778,7 +940,7 @@ impl RuskerApp {
                                     self.desktop_container_card(index, Some(checkbox), cx)
                                 }
                             }
-                        })))))
+                        }))))
             })
     }
 

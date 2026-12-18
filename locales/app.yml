@@ -68,9 +68,6 @@ app.settings_section.network:
 app.settings_section.wsl_integration:
   en: "WSL Integration"
   zh-CN: "WSL 集成"
-app.settings_section.desktop_import:
-  en: "Container Import"
-  zh-CN: "容器导入"
 app.runtime_op.install:
   en: "Install/repair WSL2 environment"
   zh-CN: "安装/修复 WSL2 环境"
