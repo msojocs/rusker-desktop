@@ -476,10 +476,15 @@ pub struct ProxyServer {
 impl ProxyServer {
     /// `host:port`, as shown in lists.
     pub fn address(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
+        let host = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if host.contains(':') {
+            format!("[{}]:{}", host, self.port)
         } else {
-            format!("{}:{}", self.host, self.port)
+            format!("{}:{}", host, self.port)
         }
     }
 
@@ -497,7 +502,11 @@ impl ProxyServer {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        let host = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
         let valid_host = !host.is_empty()
             && host.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':')
@@ -1395,7 +1404,8 @@ mod tests {
             default_action: RuleAction::Direct,
             last_server_id: 0,
         };
-        assert!(settings.validate().is_ok());
+        let validation = settings.validate();
+        assert!(validation.is_ok(), "{validation:?}");
         assert_eq!(
             settings.helper_config(),
             "default DIRECT\nrule 0\tweb; api-*\t*.example.com; 10.0.0.0/8\t443\tPROXY 1\ncommit\n"

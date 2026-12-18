@@ -154,10 +154,7 @@ fn normalize_source(source: &str) -> Option<String> {
     }
     if matches!(
         source,
-        "/var/run/docker.sock"
-            | "/run/docker.sock"
-            | "//var/run/docker.sock"
-            | "//run/docker.sock"
+        "/var/run/docker.sock" | "/run/docker.sock" | "//var/run/docker.sock" | "//run/docker.sock"
     ) {
         return Some(DOCKER_SOCKET_PATH.to_owned());
     }
