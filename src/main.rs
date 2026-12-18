@@ -93,6 +93,14 @@ fn main() {
         .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Always animate: page, sidebar and settings transitions play
+            // even when the OS asks for reduced motion (Windows "Animation
+            // effects" off), which would otherwise freeze them on the end
+            // frame.
+            gpui_kit::base::set_reduce_motion_preference(
+                gpui_kit::base::ReduceMotionPreference::Allow,
+                cx,
+            );
             apply_theme(settings.theme, cx);
             // In-app title bar (gpui-component `TitleBar`): the native caption
             // is hidden, the app draws its own bar and window controls. On

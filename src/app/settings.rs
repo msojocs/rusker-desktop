@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::{
@@ -21,9 +21,10 @@ use gpui_kit::{
     },
     div, ease_out_quint,
     prelude::FluentBuilder as _,
-    px, rgb, Anchor, Animation, AnimationExt as _, App, AppContext as _, Context, Div, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    px, rgb, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div,
+    Entity, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window,
 };
 use rusker_desktop::{
     runtime_host::{
@@ -98,6 +99,27 @@ const NETWORKING_DOCS_URL: &str = "https://docs.docker.com/engine/network/";
 
 /// Encapsulates all draft inputs, editor state, navigation scroll, and apply
 /// progress owned by the Settings page.
+/// An eased scroll of the settings view from one offset to another.
+struct ScrollMotion {
+    from: Pixels,
+    to: Pixels,
+    started: Instant,
+    /// Offset written on the previous frame; any other value means the user
+    /// scrolled meanwhile, which cancels the motion.
+    last: Pixels,
+}
+
+/// Length of the smooth scroll to a settings section.
+const SECTION_SCROLL_MS: f32 = 420.;
+
+fn ease_in_out_cubic(t: f32) -> f32 {
+    if t < 0.5 {
+        4. * t * t * t
+    } else {
+        1. - (-2. * t + 2.).powi(3) / 2.
+    }
+}
+
 pub(super) struct SettingsUiState {
     /// Edits not yet applied. Proxy addresses and the Resource Saver
     /// threshold live in their input states instead.
@@ -110,6 +132,8 @@ pub(super) struct SettingsUiState {
     pub(super) error: Option<String>,
     scroll: ScrollHandle,
     nav_target: Option<usize>,
+    /// Smooth scroll toward a section picked in the section nav.
+    scroll_motion: Option<ScrollMotion>,
     http_proxy_input: Entity<InputState>,
     https_proxy_input: Entity<InputState>,
     no_proxy_input: Entity<InputState>,
@@ -224,6 +248,7 @@ impl SettingsUiState {
             error: None,
             scroll: ScrollHandle::new(),
             nav_target: None,
+            scroll_motion: None,
             http_proxy_input,
             https_proxy_input,
             no_proxy_input,
@@ -1298,6 +1323,13 @@ impl RuskerApp {
     /// The section whose heading is at the top of the scroll view, or the
     /// one last clicked when the view cannot scroll that far.
     fn active_settings_section(&self, sections: &[SettingsSection]) -> usize {
+        // Mid-scroll, point at the destination instead of every section the
+        // view passes on the way.
+        if let (Some(_), Some(target)) =
+            (&self.settings_ui.scroll_motion, self.settings_ui.nav_target)
+        {
+            return target.min(sections.len().saturating_sub(1));
+        }
         let top = self
             .settings_ui
             .scroll
@@ -1312,19 +1344,68 @@ impl RuskerApp {
         }
     }
 
+    /// Start an eased scroll that brings section `index` to the top. Falls
+    /// back to an instant jump before the first layout or with reduced motion.
+    fn scroll_to_settings_section(&mut self, index: usize, cx: &App) {
+        let scroll = &self.settings_ui.scroll;
+        let Some(item) = scroll.bounds_for_item(index) else {
+            self.settings_ui.scroll_motion = None;
+            scroll.scroll_to_top_of_item(index);
+            return;
+        };
+        let to = (scroll.bounds().top() - item.top()).clamp(-scroll.max_offset().y, px(0.));
+        let from = scroll.offset().y;
+        if cx.reduce_motion() || from == to {
+            self.settings_ui.scroll_motion = None;
+            scroll.set_offset(gpui_kit::point(scroll.offset().x, to));
+            return;
+        }
+        self.settings_ui.scroll_motion = Some(ScrollMotion {
+            from,
+            to,
+            started: Instant::now(),
+            last: from,
+        });
+    }
+
+    /// Advance the section scroll by one frame. Returns whether it is still
+    /// running and needs another frame.
+    pub(super) fn tick_settings_scroll(&mut self) -> bool {
+        let Some(motion) = self.settings_ui.scroll_motion.as_mut() else {
+            return false;
+        };
+        let scroll = &self.settings_ui.scroll;
+        let offset = scroll.offset();
+        if offset.y != motion.last {
+            // The user scrolled; let go.
+            self.settings_ui.scroll_motion = None;
+            return false;
+        }
+        let t = (motion.started.elapsed().as_secs_f32() * 1000. / SECTION_SCROLL_MS).min(1.);
+        let y = motion.from + (motion.to - motion.from) * ease_in_out_cubic(t);
+        scroll.set_offset(gpui_kit::point(offset.x, y));
+        motion.last = y;
+        if t >= 1. {
+            self.settings_ui.scroll_motion = None;
+            return false;
+        }
+        true
+    }
+
     fn settings_nav_item(
         &self,
         index: usize,
         section: SettingsSection,
         selected: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let accent = if cx.theme().mode.is_dark() {
             rgb(0x60A5FA).into()
         } else {
             brand_color(cx)
         };
-        div()
+        let muted = cx.theme().muted_foreground;
+        let item = div()
             .id(("settings-nav", index))
             .ml(px(-1.))
             .pl_5()
@@ -1339,15 +1420,30 @@ impl RuskerApp {
             .cursor_pointer()
             .when(selected, |this| this.font_semibold().text_color(accent))
             .when(!selected, |this| {
-                this.text_color(cx.theme().muted_foreground)
+                this.text_color(muted)
                     .hover(|style| style.text_color(cx.theme().foreground))
             })
             .child(section.title())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.settings_ui.nav_target = Some(index);
-                this.settings_ui.scroll.scroll_to_top_of_item(index);
+                this.scroll_to_settings_section(index, cx);
                 cx.notify();
-            }))
+            }));
+        if !selected {
+            return item.into_any_element();
+        }
+        // The newly active entry fades its accent bar and label in. The
+        // animation state is dropped while the entry is inactive, so it
+        // replays each time the entry becomes active.
+        item.with_animation(
+            ("settings-nav-active", index),
+            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+            move |this, delta| {
+                this.border_color(accent.opacity(delta))
+                    .text_color(muted.blend(accent.opacity(delta)))
+            },
+        )
+        .into_any_element()
     }
 
     fn render_settings_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {

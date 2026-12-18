@@ -1575,7 +1575,7 @@ impl RuskerApp {
                 .cursor_pointer()
                 .hover(|row| row.bg(cx.theme().accent))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.page = Page::Containers;
+                    this.switch_page(Page::Containers);
                     this.select_container(id.clone(), cx);
                 }))
                 .child(

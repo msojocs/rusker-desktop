@@ -106,6 +106,18 @@ impl Page {
         }
     }
 
+    /// Position in the sidebar; decides which way a page switch slides.
+    fn order(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Containers => 1,
+            Self::Images => 2,
+            Self::Volumes => 3,
+            Self::ContainerProxy => 4,
+            Self::Settings => 5,
+        }
+    }
+
     fn title(self) -> String {
         match self {
             Self::Overview => t!("app.page.overview").into(),
@@ -114,6 +126,23 @@ impl Page {
             Self::Volumes => t!("app.page.volumes").into(),
             Self::ContainerProxy => t!("app.page.container_proxy").into(),
             Self::Settings => t!("app.page.settings").into(),
+        }
+    }
+}
+
+/// The most recent page switch. `seq` keys the enter animations so they
+/// replay on every switch; zero means no switch yet (no animation at launch).
+#[derive(Clone, Copy)]
+struct PageMotion {
+    from: Page,
+    seq: usize,
+}
+
+impl Default for PageMotion {
+    fn default() -> Self {
+        Self {
+            from: Page::Overview,
+            seq: 0,
         }
     }
 }
@@ -270,6 +299,9 @@ pub struct RuskerApp {
     /// (Windows "Animation effects" off) — a progress spinner must move.
     motion_epoch: Instant,
     page: Page,
+    /// Last page switch, used to slide the sidebar highlight and the page
+    /// content in from the direction of travel.
+    page_motion: PageMotion,
     /// Sidebar shows icons only (labels move into tooltips).
     sidebar_collapsed: bool,
     snapshot: EngineSnapshot,
@@ -502,6 +534,7 @@ impl RuskerApp {
             shutdown_done: false,
             motion_epoch: Instant::now(),
             page: Page::Overview,
+            page_motion: PageMotion::default(),
             sidebar_collapsed: false,
             snapshot: EngineSnapshot::default(),
             connected: false,
@@ -737,7 +770,7 @@ impl RuskerApp {
             self.container_navigation.reset();
             self.compose_config_view = None;
         }
-        self.page = page;
+        self.switch_page(page);
         if entering_containers {
             self.reset_container_tools();
             // The sidebar entry always opens the container list, not the
@@ -765,6 +798,17 @@ impl RuskerApp {
             self.enter_container_proxy(cx);
         }
         cx.notify();
+    }
+
+    /// Set the visible page and start its switch animation.
+    fn switch_page(&mut self, page: Page) {
+        if self.page != page {
+            self.page_motion = PageMotion {
+                from: self.page,
+                seq: self.page_motion.seq + 1,
+            };
+        }
+        self.page = page;
     }
 
     /// Launch-time hook: installs a missing runtime and starts the managed
@@ -1663,7 +1707,9 @@ impl RuskerApp {
                 .child(separator)
                 .child(skeleton());
         }
-        nav.child(self.nav_item(Page::Overview, IconName::LayoutDashboard, cx))
+        nav.relative()
+            .child(self.nav_highlight(cx))
+            .child(self.nav_item(Page::Overview, IconName::LayoutDashboard, cx))
             .child(self.nav_item(Page::Containers, AssetIcon::Container, cx))
             .child(self.nav_item(Page::Images, AssetIcon::Layers2, cx))
             .child(self.nav_item(Page::Volumes, AssetIcon::Database, cx))
@@ -1674,6 +1720,46 @@ impl RuskerApp {
             .child(self.nav_item(Page::Settings, IconName::Settings, cx))
             .child(div().flex_1())
             .child(self.sidebar_toggle(cx))
+    }
+
+    /// Top of a sidebar row inside the nav column, mirroring its layout:
+    /// padding, fixed-height rows with gaps, and the separator before
+    /// Settings.
+    fn nav_slot_top(page: Page) -> f32 {
+        let main_rows = if cfg!(windows) { 5. } else { 4. };
+        let row = NAV_ROW_HEIGHT + NAV_ROW_GAP;
+        match page {
+            Page::Settings => {
+                NAV_PADDING_TOP + main_rows * row + NAV_SEPARATOR_HEIGHT + NAV_ROW_GAP
+            }
+            page => NAV_PADDING_TOP + page.order() as f32 * row,
+        }
+    }
+
+    /// Selected-row background that glides from the previous page's row to
+    /// the current one.
+    fn nav_highlight(&self, cx: &mut Context<Self>) -> AnyElement {
+        let to = Self::nav_slot_top(self.page);
+        let highlight = div()
+            .absolute()
+            .left(px(8.))
+            .right(px(8.))
+            .top(px(to))
+            .h(px(NAV_ROW_HEIGHT))
+            .rounded_md()
+            .bg(brand_color(cx).opacity(0.16));
+        let motion = self.page_motion;
+        if motion.seq == 0 {
+            return highlight.into_any_element();
+        }
+        let from = Self::nav_slot_top(motion.from);
+        highlight
+            .with_animation(
+                ("nav-highlight", motion.seq),
+                Animation::new(Duration::from_millis(PAGE_MOTION_MS)).with_easing(ease_out_quint()),
+                move |this, delta| this.top(px(from + (to - from) * delta)),
+            )
+            .into_any_element()
     }
 
     fn sidebar_width(&self) -> f32 {
@@ -1812,12 +1898,11 @@ impl RuskerApp {
     ) -> impl IntoElement {
         let selected = self.page == page;
         let collapsed = self.sidebar_collapsed;
-        let accent = brand_color(cx);
         div()
             .id(SharedString::from(format!("nav-{}", page.key())))
             .mx_2()
             .px_3()
-            .h(px(36.))
+            .h(px(NAV_ROW_HEIGHT))
             .rounded_md()
             .flex()
             .items_center()
@@ -1825,9 +1910,7 @@ impl RuskerApp {
             .gap_3()
             .text_sm()
             .cursor_pointer()
-            .when(selected, |this| {
-                this.bg(accent.opacity(0.16)).font_semibold()
-            })
+            .when(selected, |this| this.font_semibold())
             .when(!selected, |this| {
                 this.hover(|style| style.bg(cx.theme().sidebar_accent))
             })
@@ -2898,7 +2981,8 @@ fn container_menu(
 
 impl Render for RuskerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.wants_motion() {
+        let settings_scrolling = self.tick_settings_scroll();
+        if settings_scrolling || self.wants_motion() {
             // Keep redrawing while a loading indicator is visible.
             window.request_animation_frame();
         }
@@ -2924,12 +3008,34 @@ impl Render for RuskerApp {
             }
         }
 
+        let content = content.child(page);
+        let motion = self.page_motion;
+        let content = if motion.seq == 0 {
+            content.into_any_element()
+        } else {
+            // Moving down the sidebar brings the page up from below, moving
+            // up brings it down from above.
+            let shift = if self.page.order() >= motion.from.order() {
+                PAGE_ENTER_SHIFT
+            } else {
+                -PAGE_ENTER_SHIFT
+            };
+            content
+                .with_animation(
+                    ("page-enter", motion.seq),
+                    Animation::new(Duration::from_millis(PAGE_MOTION_MS))
+                        .with_easing(ease_out_quint()),
+                    move |this, delta| this.relative().top(px(shift * (1. - delta))).opacity(delta),
+                )
+                .into_any_element()
+        };
+
         let body = div()
             .flex_1()
             .min_h_0()
             .flex()
             .child(self.render_sidebar(cx))
-            .child(content.child(page));
+            .child(content);
 
         window_border().child(
             div()
@@ -2954,6 +3060,16 @@ impl Render for RuskerApp {
 
 const SIDEBAR_WIDTH: f32 = 216.;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 56.;
+/// Sidebar layout, shared by the rows and the sliding highlight.
+const NAV_PADDING_TOP: f32 = 12.;
+const NAV_ROW_HEIGHT: f32 = 36.;
+const NAV_ROW_GAP: f32 = 4.;
+/// One-pixel rule plus its 8px vertical margins.
+const NAV_SEPARATOR_HEIGHT: f32 = 17.;
+/// Length of a page switch (sidebar highlight and content entrance).
+const PAGE_MOTION_MS: u64 = 280;
+/// How far, in pixels, the new page travels vertically as it fades in.
+const PAGE_ENTER_SHIFT: f32 = 24.;
 /// Seconds per spinner revolution.
 const SPINNER_PERIOD_SECS: f32 = 0.9;
 /// Seconds per status-dot breath.
