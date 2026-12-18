@@ -79,10 +79,7 @@ use desktop_import::DesktopImportState;
 use images::{ImageState, ImageTables};
 use navigation::{ContainerNavigation, ContainerPage};
 use run::RunForm;
-use settings::{
-    disk_location_setting, follows_other_proxy, settings_label, sync_container_proxy,
-    SettingsUiState,
-};
+use settings::{disk_location_setting, settings_label, SettingsUiState};
 use volumes::{VolumeState, VolumeTables};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -392,12 +389,6 @@ impl RuskerApp {
                 change_theme(mode, app_cx);
             }
         });
-        // The system / Engine proxy may have changed since the last run.
-        if follows_other_proxy(settings.container_proxy.mode) {
-            if let Err(error) = sync_container_proxy(&settings) {
-                settings_warning.get_or_insert(error);
-            }
-        }
         let (shared_runtime, runtime_init_error) =
             match rusker_desktop::runtime::build_shared_runtime() {
                 Ok(runtime) => (Some(runtime), None),

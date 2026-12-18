@@ -41,8 +41,6 @@ impl ThemePreference {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxyMode {
-    /// Containers only: whatever the Engine (host) proxy resolves to.
-    SameAsHost,
     /// The operating system's proxy, read when it is applied.
     System,
     #[default]
@@ -52,11 +50,9 @@ pub enum ProxyMode {
 
 impl ProxyMode {
     pub const ENGINE: [Self; 3] = [Self::System, Self::None, Self::Manual];
-    pub const CONTAINER: [Self; 4] = [Self::SameAsHost, Self::System, Self::None, Self::Manual];
 
     pub fn label(self) -> String {
         match self {
-            Self::SameAsHost => t!("settings.proxy_mode.same_as_host"),
             Self::System => t!("settings.proxy_mode.system"),
             Self::None => t!("settings.proxy_mode.none"),
             Self::Manual => t!("settings.proxy_mode.manual"),
@@ -137,29 +133,6 @@ impl ResolvedProxy {
     pub fn engine_proxies(&self) -> Map<String, Value> {
         self.to_map(["http-proxy", "https-proxy", "no-proxy"])
     }
-
-    /// The `proxies.default` object of the Docker CLI's `config.json`. The
-    /// CLI injects it into containers it creates and into builds as
-    /// `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`.
-    pub fn client_proxies(&self) -> Map<String, Value> {
-        self.to_map(["httpProxy", "httpsProxy", "noProxy"])
-    }
-
-    /// Environment variables for a new container, upper- and lowercase
-    /// like the Docker CLI sets them.
-    pub fn container_env(&self) -> Vec<String> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let mut env = Vec::new();
-        for (name, value) in self.fields() {
-            if !value.is_empty() {
-                env.push(format!("{name}={value}"));
-                env.push(format!("{}={value}", name.to_ascii_lowercase()));
-            }
-        }
-        env
-    }
 }
 
 impl DockerProxySettings {
@@ -176,9 +149,9 @@ impl DockerProxySettings {
         Ok(())
     }
 
-    /// The addresses this setting stands for right now. `host` is what
-    /// "same as host proxy" refers to; the system proxy is read on each call.
-    pub fn resolve(&self, host: Option<&DockerProxySettings>) -> ResolvedProxy {
+    /// The addresses this setting stands for right now; the system proxy is
+    /// read on each call.
+    pub fn resolve(&self) -> ResolvedProxy {
         match self.mode {
             ProxyMode::None => ResolvedProxy::default(),
             ProxyMode::Manual => {
@@ -190,16 +163,12 @@ impl DockerProxySettings {
                 }
             }
             ProxyMode::System => system_proxy(),
-            ProxyMode::SameAsHost => host
-                .filter(|host| host.mode != ProxyMode::SameAsHost)
-                .map(|host| host.resolve(None))
-                .unwrap_or_default(),
         }
     }
 
     /// The Engine's `proxies` object for `daemon.json` (empty for no proxy).
     pub fn engine_proxies(&self) -> Map<String, Value> {
-        self.resolve(None).engine_proxies()
+        self.resolve().engine_proxies()
     }
 
     pub fn engine_config_fragment(&self) -> String {
@@ -856,9 +825,6 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     pub language: LanguagePreference,
     pub docker_proxy: DockerProxySettings,
-    /// Proxy for outbound traffic from containers (Docker Desktop's
-    /// "Containers proxy").
-    pub container_proxy: DockerProxySettings,
     pub wsl: WslSettings,
     pub resource_saver: ResourceSaverSettings,
     pub vm: VmSettings,
@@ -871,15 +837,9 @@ pub struct AppSettings {
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if self.docker_proxy.mode == ProxyMode::SameAsHost {
-            return Err(t!("settings.error.engine_proxy_same_as_host").into_owned());
-        }
         self.docker_proxy
             .validate()
             .map_err(|error| t!("settings.error.engine_proxy", error = error).into_owned())?;
-        self.container_proxy
-            .validate()
-            .map_err(|error| t!("settings.error.container_proxy", error = error).into_owned())?;
         self.resource_saver.validate()?;
         self.vm.validate()?;
         self.network.validate()?;
@@ -891,7 +851,6 @@ impl AppSettings {
             theme: self.theme,
             language: self.language,
             docker_proxy: self.docker_proxy.normalized(),
-            container_proxy: self.container_proxy.normalized(),
             wsl: self.wsl.normalized(),
             resource_saver: self.resource_saver.clone(),
             vm: self.vm.normalized(),
@@ -899,12 +858,6 @@ impl AppSettings {
             transparent_proxy: self.transparent_proxy.normalized(),
             skip_docker_context_prompt: self.skip_docker_context_prompt,
         }
-    }
-
-    /// The container proxy addresses right now ("same as host" follows the
-    /// Engine proxy).
-    pub fn container_proxy_resolved(&self) -> ResolvedProxy {
-        self.container_proxy.resolve(Some(&self.docker_proxy))
     }
 }
 
@@ -1141,87 +1094,6 @@ pub fn docker_client_config_path() -> Option<PathBuf> {
     directories::UserDirs::new().map(|dirs| dirs.home_dir().join(".docker").join("config.json"))
 }
 
-/// Writes the container proxy into `proxies.default` of the Docker CLI
-/// config at `path`, leaving every other key untouched (an empty object is
-/// removed when the proxy is disabled). Returns whether the file changed.
-pub fn apply_client_proxy(path: &Path, proxy: &ResolvedProxy) -> Result<bool, SettingsError> {
-    let current = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(source) => {
-            return Err(SettingsError::io(
-                t!("settings.action.read_client_config"),
-                path,
-                source,
-            ))
-        }
-    };
-    let Some(updated) = merge_client_proxies(&current, &proxy.client_proxies())
-        .map_err(SettingsError::Validation)?
-    else {
-        return Ok(false);
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| {
-            SettingsError::io(
-                t!("settings.action.create_client_config_dir"),
-                parent,
-                source,
-            )
-        })?;
-    }
-    fs::write(path, updated).map_err(|source| {
-        SettingsError::io(t!("settings.action.write_client_config"), path, source)
-    })?;
-    Ok(true)
-}
-
-/// Returns the new `config.json` text when `proxies.default` must change.
-fn merge_client_proxies(
-    current: &str,
-    desired: &Map<String, Value>,
-) -> Result<Option<String>, String> {
-    let mut document = if current.trim().is_empty() {
-        Map::new()
-    } else {
-        match serde_json::from_str::<Value>(current) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => return Err(t!("settings.error.client_config_not_object").into_owned()),
-            Err(error) => {
-                return Err(t!("settings.error.client_config_invalid", error = error).into_owned())
-            }
-        }
-    };
-    let existing = document
-        .get("proxies")
-        .and_then(|proxies| proxies.get("default"))
-        .cloned();
-    let wanted = (!desired.is_empty()).then(|| Value::Object(desired.clone()));
-    if existing == wanted {
-        return Ok(None);
-    }
-    let proxies = document
-        .entry("proxies")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(proxies) = proxies else {
-        return Err(t!("settings.error.client_proxies_not_object").into_owned());
-    };
-    match wanted {
-        Some(value) => {
-            proxies.insert("default".into(), value);
-        }
-        None => {
-            proxies.remove("default");
-            if proxies.is_empty() {
-                document.remove("proxies");
-            }
-        }
-    }
-    let formatted = serde_json::to_string_pretty(&Value::Object(document))
-        .map_err(|error| error.to_string())?;
-    Ok(Some(format!("{formatted}\n")))
-}
-
 #[derive(Debug, Error)]
 pub enum SettingsError {
     #[error("{}", t!("settings.error.directory_unavailable"))]
@@ -1440,32 +1312,11 @@ mod tests {
     }
 
     #[test]
-    fn container_env_sets_upper_and_lowercase_variables() {
-        let env = proxy().resolve(None).container_env();
-        assert!(env.contains(&"HTTP_PROXY=http://127.0.0.1:8080".to_string()));
-        assert!(env.contains(&"http_proxy=http://127.0.0.1:8080".to_string()));
-        assert!(env.contains(&"no_proxy=localhost,127.0.0.1,::1".to_string()));
-        assert!(DockerProxySettings::default()
-            .resolve(None)
-            .container_env()
-            .is_empty());
-    }
-
-    #[test]
-    fn same_as_host_follows_the_engine_proxy() {
-        let container = DockerProxySettings {
-            mode: ProxyMode::SameAsHost,
-            http_proxy: "http://ignored:1".into(),
-            ..DockerProxySettings::default()
-        };
-        assert_eq!(container.resolve(Some(&proxy())), proxy().resolve(None));
-        assert!(container
-            .resolve(Some(&DockerProxySettings::default()))
-            .is_empty());
+    fn manual_fields_are_unused_in_other_modes() {
         // Manual fields are kept but unused while another mode is selected.
         let mut none = proxy();
         none.mode = ProxyMode::None;
-        assert!(none.resolve(None).is_empty());
+        assert!(none.resolve().is_empty());
         assert!(none.validate().is_ok());
     }
 
@@ -1484,15 +1335,11 @@ mod tests {
         let saved = serde_json::to_value(&system).expect("序列化");
         assert_eq!(saved["mode"], "system");
         assert!(saved.get("enabled").is_none());
-        let app: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).expect("旧设置");
-        assert_eq!(app.container_proxy.mode, ProxyMode::None);
-    }
-
-    #[test]
-    fn engine_proxy_cannot_be_same_as_host() {
-        let mut settings = AppSettings::default();
-        settings.docker_proxy.mode = ProxyMode::SameAsHost;
-        assert!(settings.validate().is_err());
+        // The removed container proxy setting is ignored in old files.
+        let app: AppSettings =
+            serde_json::from_str(r#"{"theme":"dark","container_proxy":{"mode":"same-as-host"}}"#)
+                .expect("旧设置");
+        assert_eq!(app.theme, ThemePreference::Dark);
     }
 
     #[test]
@@ -1519,60 +1366,6 @@ mod tests {
         assert_eq!(socks, ResolvedProxy::default());
         let scheme = sanitize_proxy(parse_windows_proxy("socks5://s:1080", ""));
         assert!(scheme.is_empty());
-    }
-
-    #[test]
-    fn merges_client_proxies_without_touching_other_keys() {
-        let current = r#"{"auths":{"x":{}},"proxies":{"other":{"httpProxy":"http://a:1"}}}"#;
-        let desired = proxy().resolve(None).client_proxies();
-        let merged = merge_client_proxies(current, &desired)
-            .expect("合并")
-            .expect("应有变化");
-        let value: Value = serde_json::from_str(&merged).expect("JSON");
-        assert!(value["auths"]["x"].is_object());
-        assert_eq!(value["proxies"]["other"]["httpProxy"], "http://a:1");
-        assert_eq!(
-            value["proxies"]["default"]["httpProxy"],
-            "http://127.0.0.1:8080"
-        );
-        assert_eq!(
-            value["proxies"]["default"]["noProxy"],
-            "localhost,127.0.0.1,::1"
-        );
-        assert_eq!(merge_client_proxies(&merged, &desired).expect("合并"), None);
-
-        // Disabling removes only `proxies.default`.
-        let disabled = merge_client_proxies(&merged, &Map::new())
-            .expect("合并")
-            .expect("应有变化");
-        let value: Value = serde_json::from_str(&disabled).expect("JSON");
-        assert!(value["proxies"].get("default").is_none());
-        assert!(value["proxies"]["other"].is_object());
-        let only_default = r#"{"proxies":{"default":{"httpProxy":"http://a:1"}}}"#;
-        let cleared = merge_client_proxies(only_default, &Map::new())
-            .expect("合并")
-            .expect("应有变化");
-        assert_eq!(cleared.trim(), "{}");
-
-        assert_eq!(merge_client_proxies("", &Map::new()).expect("空文件"), None);
-        assert!(merge_client_proxies("{broken", &desired).is_err());
-        assert!(merge_client_proxies("[]", &desired).is_err());
-    }
-
-    #[test]
-    fn apply_client_proxy_creates_and_updates_config_file() {
-        let directory = tempfile::tempdir().expect("临时目录");
-        let path = directory.path().join(".docker").join("config.json");
-        assert!(!apply_client_proxy(&path, &ResolvedProxy::default()).expect("无需写入"));
-        assert!(!path.exists());
-        assert!(apply_client_proxy(&path, &proxy().resolve(None)).expect("写入"));
-        assert!(!apply_client_proxy(&path, &proxy().resolve(None)).expect("无变化"));
-        let value: Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("读取")).expect("JSON");
-        assert_eq!(
-            value["proxies"]["default"]["httpsProxy"],
-            "https://proxy.example.com:8443"
-        );
     }
 
     fn socks_server() -> ProxyServer {
@@ -1681,7 +1474,6 @@ mod tests {
             theme: ThemePreference::Dark,
             language: LanguagePreference::default(),
             docker_proxy: proxy(),
-            container_proxy: DockerProxySettings::default(),
             wsl: WslSettings {
                 integrations: BTreeMap::from([
                     ("Ubuntu-24.04".into(), true),

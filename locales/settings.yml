@@ -11,9 +11,6 @@ settings.theme.light:
 settings.theme.dark:
   en: "Dark"
   zh-CN: "深色"
-settings.proxy_mode.same_as_host:
-  en: "Same as host proxy"
-  zh-CN: "与主机代理相同"
 settings.proxy_mode.system:
   en: "System proxy"
   zh-CN: "系统代理"
@@ -56,24 +53,9 @@ settings.error.subnet_host_bits:
 settings.error.subnet_reserved:
   en: "Docker subnet \"%{value}\" must not use a loopback, multicast, or unspecified address"
   zh-CN: "Docker 子网“%{value}”不能使用回环、组播或未指定地址"
-settings.error.engine_proxy_same_as_host:
-  en: "The Engine proxy cannot use \"Same as host proxy\""
-  zh-CN: "Engine 代理不能选择“与主机代理相同”"
 settings.error.engine_proxy:
   en: "Engine proxy: %{error}"
   zh-CN: "Engine 代理：%{error}"
-settings.error.container_proxy:
-  en: "Container proxy: %{error}"
-  zh-CN: "容器代理：%{error}"
-settings.error.client_config_not_object:
-  en: "Docker client config.json is not a JSON object; not modified"
-  zh-CN: "Docker 客户端 config.json 不是 JSON 对象，未修改"
-settings.error.client_config_invalid:
-  en: "Docker client config.json is invalid; not modified: %{error}"
-  zh-CN: "Docker 客户端 config.json 格式无效，未修改：%{error}"
-settings.error.client_proxies_not_object:
-  en: "proxies in Docker client config.json is not a JSON object; not modified"
-  zh-CN: "Docker 客户端 config.json 中的 proxies 不是 JSON 对象，未修改"
 settings.error.directory_unavailable:
   en: "Unable to determine the application config directory"
   zh-CN: "无法确定应用配置目录"
@@ -113,15 +95,6 @@ settings.action.write_settings:
 settings.action.set_permissions:
   en: "set file permissions"
   zh-CN: "设置文件权限"
-settings.action.read_client_config:
-  en: "read Docker client config"
-  zh-CN: "读取 Docker 客户端配置"
-settings.action.create_client_config_dir:
-  en: "create Docker client config directory"
-  zh-CN: "创建 Docker 客户端配置目录"
-settings.action.write_client_config:
-  en: "write Docker client config"
-  zh-CN: "写入 Docker 客户端配置"
 settings.rule_action.direct:
   en: "Direct"
   zh-CN: "直连"

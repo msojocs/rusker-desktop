@@ -117,7 +117,7 @@ impl EngineProxyState {
                 .settings
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .resolve(None),
+                .resolve(),
             Profile::Server(id) => {
                 let url = self
                     .servers
