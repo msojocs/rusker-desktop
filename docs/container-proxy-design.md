@@ -1,6 +1,6 @@
 # 容器代理：动态控制与分流方案取舍
 
-> 状态：设计讨论，尚未实施。本文记录在 v0.2.5「统一注入容器代理 + DooD 注入」之后，对后续演进方向的调研与取舍，供决策时参考。现状行为见 [settings.md 的“容器代理”](settings.md#容器代理)。
+> 状态：设计讨论。其中**按域名分流已按路径 B 以 eBPF 实现**，并参照 Proxifier 支持多代理服务器与按容器名/端口的规则（容器代理页面），见第 7 节与 [settings.md 的“容器透明代理”](settings.md#容器透明代理ebpf实验性)；其余方案尚未实施。本文记录在 v0.2.5「统一注入容器代理 + DooD 注入」之后，对后续演进方向的调研与取舍，供决策时参考。现状行为见 [settings.md 的“容器代理”](settings.md#容器代理)。
 
 ## 1. 现状与局限
 
@@ -189,3 +189,31 @@ Rancher Desktop（Windows）在 Preferences → WSL → Proxy 中提供代理设
 2. **目标三的策略路由 + TUN**：需要“不读环境变量的程序也强制走代理”时引入，中继、策略存储与 UI 可与方案 2 复用。先做最小原型：VM 内手动配置 ipset + 策略路由 + tun2socks，选一个容器动态开关，验证 TCP 连通与已有连接不中断；原型阶段即需覆盖 DNS（见第 5 节 Rancher Desktop 的教训）。
 3. **eBPF**：仅当需要支持 host 网络容器或按 cgroup 精确识别时，再替换引流层；加载失败回退到上一层。
 4. **按域名分流**：优先验证 Windows 侧 Clash TUN + fake-ip（零开发）；不可行再评估在 Rusker 内实现 fake-ip。
+
+## 7. 实现：eBPF 透明代理（目标二，路径 B）
+
+参考 [proxifier-linux](https://github.com/msojocs/proxifier-linux) 的 cgroup socket 钩子思路，落地为“fake-ip DNS + eBPF connect 改写 + 用户态中继”，出口复用 Engine relay。
+
+| 组件 | 位置 | 作用 |
+|---|---|---|
+| eBPF 程序 | `helpers/vm-proxy/src/tproxy/bpf.rs` | 运行时手工组装字节码并用 `bpf(2)` 加载；`connect4/6`、`sendmsg4/6`、`recvmsg4/6`、`sock_ops` 经 `bpf_link` 挂到 cgroup v2 根 |
+| DNS | `tproxy/dns.rs` | 可能走代理/阻止的域名返回 198.18.0.0/16 假地址（TTL 1），AAAA/HTTPS/SVCB 返回空；确定直连的转发给 `/etc/resolv.conf` |
+| 中继 | `tproxy/mod.rs` | 监听 `198.19.0.1:23129`；按 `{源 IP, 源端口}` 从 eBPF 表取原目标；假地址反查域名，或嗅探 SNI/Host；按容器名、域名/地址、端口匹配规则；代理经 `127.0.0.1:23128` 发 `CONNECT 域名:端口`（`Proxy-Rusker-Profile: server <id>`），直连由 VM 连接；每条连接经 stdout 回报 `open`/`up`/`stat`/`close` 事件 |
+| 容器名 | `tproxy/containers.rs` | 经 `/var/run/docker.sock` 的 `GET /containers/json` 建立“地址 → 容器名”缓存（最小 JSON 解析，零依赖） |
+| 规则 | `tproxy/rules.rs` | Proxifier 风格：容器、目标（域名通配、IPv4 地址/范围/CIDR）、端口 → `DIRECT`/`BLOCK`/`PROXY <id>`，首条命中生效；推导 DNS 决策与内核地址表；桌面端经 `#[path]` 共用同一文件做保存前校验 |
+| Windows 侧 | `src/runtime_host/transparent_proxy.rs` | 启停 `rusker-vm-proxy --tproxy` 会话、经 stdin 下发规则、汇报状态、汇总连接列表 |
+| Windows 出口 | `http_proxy.rs` / `engine_proxy.rs` | 识别 `Proxy-Rusker-Profile` 头（转发前删除），连接所选代理服务器：HTTP/HTTPS 上游转发 `CONNECT`（附 Basic 认证），SOCKS5 上游做 RFC 1928/1929 握手 |
+| 界面 | `src/app/container_proxy.rs` | 左侧“容器代理”页面：实时连接、规则、代理服务器 |
+
+与第 2 节方案 4 的难点逐条对应：
+
+- **丢失域名**：由 fake-ip 解决；直接访问 IP 的连接在默认动作为代理时进入中继，靠 SNI/Host 嗅探补回域名。
+- **获取原目标**：`connect4` 以 socket cookie 记录原目标，`sock_ops` 在 `TCP_CONNECT_CB`（源端口已分配、SYN 未发出）把它转存到以 `{源 IP, 源端口}` 为键的表，中继 `accept` 后按对端地址查表。容器流量经路由送达 VM 本地地址，不经过 SNAT，对端地址即容器地址。
+- **只作用于容器**：程序比较 `bpf_get_netns_cookie` 与 helper 自身的网络命名空间 cookie，宿主网络命名空间（helper 自身直连、`--network host`）放行，也就无需 SO_MARK 防环。例外：Docker 内嵌 DNS 在上游为宿主本机地址（WSL 的 `10.255.255.254`）时从宿主命名空间转发，实测会绕过拦截，因此宿主命名空间中 `comm == dockerd` 的 53 端口流量也交给 DNS，宿主发往假地址段的 TCP 交给中继。挂在 cgroup 根而不是 `docker/` 子树，是为了覆盖 dockerd 内嵌 DNS 在容器网络命名空间里发出的上游查询（该线程属于 dockerd 的 cgroup）。
+- **UDP/QUIC**：按第 2 节的初期取舍，发往假地址的 UDP 直接拒绝；DNS 是唯一被改写的 UDP，回包由 `recvmsg` 还原来源。
+- **构建发布**：不引入 aya/libbpf/clang；程序只访问稳定 UAPI 结构 `bpf_sock_addr`、`bpf_sock_ops` 的固定偏移，helper 仍为零依赖静态 musl 程序。
+- **兜底**：所有挂载都是 `bpf_link`，helper 退出（包括崩溃、会话结束、关闭开关）即自动卸载，不残留拦截；加载失败把校验器日志末尾报给设置页，容器网络保持原样。
+
+按容器区分目前在用户态中继中按源地址查容器名实现，因此只对进入中继的连接有效；DNS 遇到带容器或端口条件的规则时一律返回假地址，把决定推迟到中继。
+
+未做：内核态按容器区分（可在程序里增加 cgroup id 过滤表，对应目标一/方案 4）、UDP 代理（SOCKS5 UDP ASSOCIATE）、假地址表持久化、代理链与负载均衡。

@@ -122,3 +122,42 @@ settings.action.create_client_config_dir:
 settings.action.write_client_config:
   en: "write Docker client config"
   zh-CN: "写入 Docker 客户端配置"
+settings.rule_action.direct:
+  en: "Direct"
+  zh-CN: "直连"
+settings.rule_action.block:
+  en: "Block"
+  zh-CN: "阻止"
+settings.rule_action.proxy:
+  en: "Proxy %{protocol} %{address}"
+  zh-CN: "代理 %{protocol} %{address}"
+settings.rule_action.missing_server:
+  en: "Proxy (server removed)"
+  zh-CN: "代理（服务器已删除）"
+settings.rule_untitled:
+  en: "Rule %{number}"
+  zh-CN: "规则 %{number}"
+settings.error.tproxy_rule:
+  en: "Container proxy rule %{rule}: %{detail}"
+  zh-CN: "容器代理规则“%{rule}”：%{detail}"
+settings.error.rule_syntax:
+  en: "malformed rule"
+  zh-CN: "规则格式错误"
+settings.error.rule_container:
+  en: "invalid container name %{value}"
+  zh-CN: "无效的容器名 %{value}"
+settings.error.rule_target:
+  en: "invalid target %{value} (domain pattern, IPv4 address, range or CIDR)"
+  zh-CN: "无效的目标 %{value}（应为域名、IPv4 地址、范围或 CIDR）"
+settings.error.rule_port:
+  en: "invalid port %{value} (1-65535 or a range such as 8000-9000)"
+  zh-CN: "无效的端口 %{value}（1-65535，或如 8000-9000 的范围）"
+settings.error.rule_missing_server:
+  en: "the proxy server it uses no longer exists"
+  zh-CN: "所用的代理服务器已不存在"
+settings.error.proxy_server_host:
+  en: "Invalid proxy server address %{host}"
+  zh-CN: "无效的代理服务器地址 %{host}"
+settings.error.proxy_server_port:
+  en: "Invalid proxy server port (1-65535)"
+  zh-CN: "无效的代理服务器端口（1-65535）"

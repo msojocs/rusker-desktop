@@ -1624,7 +1624,7 @@ fn usage_dot(in_use: bool, cx: &gpui_kit::App) -> Div {
     }
 }
 
-fn dialog_error(error: String, cx: &gpui_kit::App) -> Div {
+pub(super) fn dialog_error(error: String, cx: &gpui_kit::App) -> Div {
     div()
         .p_3()
         .rounded_md()
@@ -1635,7 +1635,7 @@ fn dialog_error(error: String, cx: &gpui_kit::App) -> Div {
         .child(error)
 }
 
-fn dialog_footer(
+pub(super) fn dialog_footer(
     submit_id: &'static str,
     submit_label: impl Into<SharedString>,
     icon: IconName,

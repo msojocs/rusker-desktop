@@ -47,6 +47,9 @@ app.page.images:
 app.page.volumes:
   en: "Volumes"
   zh-CN: "卷"
+app.page.container_proxy:
+  en: "Container proxy"
+  zh-CN: "容器代理"
 app.page.settings:
   en: "Settings"
   zh-CN: "设置"

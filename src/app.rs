@@ -60,6 +60,7 @@ mod compose_config;
 mod compose_detail;
 mod container_actions;
 mod container_detail;
+mod container_proxy;
 mod containers;
 mod desktop_import;
 mod docker_context;
@@ -72,6 +73,7 @@ mod updates;
 mod volumes;
 
 use container_detail::{ContainerStatsState, ContainerTools};
+use container_proxy::ContainerProxyState;
 use containers::{ContainerEmpty, ContainerTables};
 use desktop_import::DesktopImportState;
 use images::{ImageState, ImageTables};
@@ -89,6 +91,8 @@ enum Page {
     Containers,
     Images,
     Volumes,
+    /// Container transparent proxy: live connections, servers, rules.
+    ContainerProxy,
     Settings,
 }
 
@@ -100,6 +104,7 @@ impl Page {
             Self::Containers => "containers",
             Self::Images => "images",
             Self::Volumes => "volumes",
+            Self::ContainerProxy => "container-proxy",
             Self::Settings => "settings",
         }
     }
@@ -110,6 +115,7 @@ impl Page {
             Self::Containers => t!("app.page.containers").into(),
             Self::Images => t!("app.page.images").into(),
             Self::Volumes => t!("app.page.volumes").into(),
+            Self::ContainerProxy => t!("app.page.container_proxy").into(),
             Self::Settings => t!("app.page.settings").into(),
         }
     }
@@ -312,6 +318,7 @@ pub struct RuskerApp {
     images: ImageState,
     run: RunForm,
     volumes: VolumeState,
+    container_proxy: ContainerProxyState,
     /// Session-only source selection, progress and per-item import results.
     desktop_import: DesktopImportState,
     updates: updates::UpdateState,
@@ -367,6 +374,7 @@ impl RuskerApp {
         let replace_image_input = cx.new(|cx| InputState::new(window, cx));
         let replace_tag_input = cx.new(|cx| InputState::new(window, cx));
         let volume_name_input = cx.new(|cx| InputState::new(window, cx));
+        let container_proxy = ContainerProxyState::new(window, cx);
         let subscription = cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -411,6 +419,7 @@ impl RuskerApp {
             Some(runtime) => match RuntimeHostService::with_runtime(runtime.clone()) {
                 Ok(host) => {
                     host.set_engine_proxy(&settings.docker_proxy);
+                    host.set_transparent_proxy(&settings.transparent_proxy);
                     host.set_engine_network(&settings.network);
                     host.set_host_networking(settings.network.host_networking);
                     host.set_resource_saver(&settings.resource_saver);
@@ -430,6 +439,8 @@ impl RuskerApp {
                             this.sync_resource_saver(cx);
                             this.sync_lan_forward(cx);
                             this.sync_engine_recovery(cx);
+                            // Transparent proxy status is read when rendering.
+                            cx.notify();
                         })
                         .is_err()
                     {
@@ -539,6 +550,7 @@ impl RuskerApp {
             images: ImageState::default(),
             run: RunForm::default(),
             volumes: VolumeState::default(),
+            container_proxy,
             desktop_import: DesktopImportState::default(),
             updates: updates::UpdateState::with_runtime(shared_runtime),
             volume_name_input,
@@ -615,6 +627,7 @@ impl RuskerApp {
             });
         }
         self.settings_ui.apply_placeholders(window, cx);
+        self.container_proxy.apply_placeholders(window, cx);
         self.apply_run_placeholders(window, cx);
     }
 
@@ -723,6 +736,7 @@ impl RuskerApp {
     fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         let entering_volumes = page == Page::Volumes && self.page != Page::Volumes;
         let entering_containers = page == Page::Containers && self.page != Page::Containers;
+        let entering_proxy = page == Page::ContainerProxy && self.page != Page::ContainerProxy;
         if page != Page::Images || self.page != Page::Images {
             self.images.selected = None;
             self.reset_image_detail();
@@ -755,6 +769,9 @@ impl RuskerApp {
         }
         if entering_volumes && self.connected {
             self.after_volume_snapshot(cx);
+        }
+        if entering_proxy {
+            self.enter_container_proxy(cx);
         }
         cx.notify();
     }
@@ -1651,7 +1668,7 @@ impl RuskerApp {
         let separator = div().mx_3().my_2().h(px(1.)).bg(cx.theme().border);
         if placeholders {
             return nav
-                .children((0..4).map(|_| skeleton()))
+                .children((0..if cfg!(windows) { 5 } else { 4 }).map(|_| skeleton()))
                 .child(separator)
                 .child(skeleton());
         }
@@ -1659,6 +1676,9 @@ impl RuskerApp {
             .child(self.nav_item(Page::Containers, AssetIcon::Container, cx))
             .child(self.nav_item(Page::Images, AssetIcon::Layers2, cx))
             .child(self.nav_item(Page::Volumes, AssetIcon::Database, cx))
+            .when(cfg!(windows), |this| {
+                this.child(self.nav_item(Page::ContainerProxy, AssetIcon::Link, cx))
+            })
             .child(separator)
             .child(self.nav_item(Page::Settings, IconName::Settings, cx))
             .child(div().flex_1())
@@ -2901,6 +2921,7 @@ impl Render for RuskerApp {
             (Page::Containers, None) => self.render_containers(cx),
             (Page::Images, None) => self.render_images(cx),
             (Page::Volumes, None) => self.render_volumes(cx),
+            (Page::ContainerProxy, None) => self.render_container_proxy(cx),
             (Page::Settings, None) => self.render_settings(cx),
         };
         let mut content = div().flex_1().min_w_0().h_full().flex().flex_col();

@@ -32,7 +32,9 @@ use std::sync::Mutex;
 
 use serde_json::{Map, Value};
 
-use crate::settings::{DockerProxySettings, ResolvedProxy};
+use crate::settings::{DockerProxySettings, ProxyServer, ResolvedProxy};
+
+use super::http_proxy::Profile;
 
 #[cfg(any(windows, test))]
 use super::mux_frame::{
@@ -87,6 +89,9 @@ pub(crate) fn daemon_proxies() -> Map<String, Value> {
 #[derive(Default)]
 pub(crate) struct EngineProxyState {
     settings: Mutex<DockerProxySettings>,
+    /// Proxy servers of the container transparent proxy
+    /// (`http_proxy::Profile::Server`).
+    servers: Mutex<Vec<ProxyServer>>,
     error: Mutex<Option<String>>,
 }
 
@@ -96,14 +101,40 @@ impl EngineProxyState {
         *self.settings.lock().unwrap_or_else(|p| p.into_inner()) = settings.clone();
     }
 
+    /// Like [`Self::configure`], for the transparent proxy's servers.
+    pub(crate) fn configure_servers(&self, servers: &[ProxyServer]) {
+        *self.servers.lock().unwrap_or_else(|p| p.into_inner()) = servers.to_vec();
+    }
+
     /// Upstream addresses for one request. The system proxy is read again
-    /// each time, like Docker Desktop's system proxy mode.
+    /// each time, like Docker Desktop's system proxy mode. A proxy server of
+    /// the transparent proxy is used for everything (no `NO_PROXY`: the
+    /// rules already chose it); an unknown one (removed meanwhile) refuses.
     #[cfg_attr(not(windows), allow(dead_code))]
-    fn upstream(&self) -> ResolvedProxy {
-        self.settings
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .resolve(None)
+    fn upstream(&self, profile: Profile) -> ResolvedProxy {
+        match profile {
+            Profile::Engine => self
+                .settings
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .resolve(None),
+            Profile::Server(id) => {
+                let url = self
+                    .servers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .find(|server| server.id == id)
+                    .map(ProxyServer::url)
+                    // Unroutable: the connection fails instead of going direct.
+                    .unwrap_or_else(|| "http://0.0.0.0:9".into());
+                ResolvedProxy {
+                    http_proxy: url.clone(),
+                    https_proxy: url,
+                    no_proxy: String::new(),
+                }
+            }
+        }
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -565,7 +596,8 @@ mod relay {
             move |proxy_side| {
                 let state = conn_state.clone();
                 async move {
-                    let _ = http_proxy::serve(proxy_side, move || state.upstream()).await;
+                    let _ =
+                        http_proxy::serve(proxy_side, move |profile| state.upstream(profile)).await;
                 }
             },
         )
@@ -626,17 +658,43 @@ mod tests {
     #[test]
     fn upstream_follows_the_settings() {
         let state = EngineProxyState::default();
-        assert!(state.upstream().is_empty());
+        assert!(state.upstream(Profile::Engine).is_empty());
         state.configure(&DockerProxySettings {
             mode: ProxyMode::Manual,
             http_proxy: "http://127.0.0.1:7890".into(),
             https_proxy: "https://proxy.example.com:8443".into(),
             no_proxy: "localhost".into(),
         });
-        let upstream = state.upstream();
+        let upstream = state.upstream(Profile::Engine);
         assert_eq!(upstream.http_proxy, "http://127.0.0.1:7890");
         assert_eq!(upstream.https_proxy, "https://proxy.example.com:8443");
         assert_eq!(upstream.no_proxy, "localhost");
+
+        // Transparent proxy servers by ID.
+        assert_eq!(
+            state.upstream(Profile::Server(1)).https_proxy,
+            "http://0.0.0.0:9"
+        );
+        state.configure_servers(&[crate::settings::ProxyServer {
+            id: 1,
+            protocol: crate::settings::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            ..Default::default()
+        }]);
+        let server = state.upstream(Profile::Server(1));
+        assert_eq!(server.https_proxy, "socks5://127.0.0.1:1080");
+        assert_eq!(server.http_proxy, server.https_proxy);
+        assert!(server.no_proxy.is_empty());
+    }
+
+    #[test]
+    fn tproxy_helper_uses_the_profile_header() {
+        let source = include_str!("../../helpers/vm-proxy/src/tproxy/mod.rs");
+        assert!(source.contains(&format!(
+            "PROFILE_HEADER: &str = \"{}\"",
+            super::super::http_proxy::PROFILE_HEADER
+        )));
     }
 
     #[test]
