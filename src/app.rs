@@ -1747,7 +1747,7 @@ impl RuskerApp {
             .top(px(to))
             .h(px(NAV_ROW_HEIGHT))
             .rounded_md()
-            .bg(brand_color(cx).opacity(0.16));
+            .bg(cx.theme().primary.opacity(0.16));
         let motion = self.page_motion;
         if motion.seq == 0 {
             return highlight.into_any_element();
@@ -1851,7 +1851,7 @@ impl RuskerApp {
     /// Centered spinner with a title, faded and slid in when the phase
     /// changes (the animation id is per phase, so it replays).
     fn render_engine_transition(&self, phase: EngineTransition, cx: &mut Context<Self>) -> Div {
-        let accent = brand_color(cx);
+        let accent = cx.theme().primary;
         div().flex_1().min_h_0().flex().justify_center().child(
             div()
                 .id(SharedString::from(format!("engine-{}", phase.key())))
@@ -1969,7 +1969,7 @@ impl RuskerApp {
             .child(
                 Icon::new(AssetIcon::Import)
                     .size(px(32.))
-                    .text_color(brand_color(cx)),
+                    .text_color(cx.theme().primary),
             )
             .child(
                 div()
@@ -3197,9 +3197,9 @@ fn table_horizontal_scrollbar<H: ScrollbarHandle + Clone>(
         .child(scrollbar)
 }
 
-/// Brand blue used for the app bar and selection accents (Docker
-/// Desktop-like). A deeper navy keeps contrast in dark mode.
-fn brand_color(cx: &App) -> Hsla {
+/// App bar background: Docker Desktop-like brand blue, a deeper navy in
+/// dark mode. Accents and indicators use `theme.primary` instead.
+fn app_bar_color(cx: &App) -> Hsla {
     if cx.theme().mode.is_dark() {
         rgb(0x1E3A8A).into()
     } else {
@@ -3233,7 +3233,7 @@ impl RuskerApp {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(brand_color(cx))
+            .bg(app_bar_color(cx))
             .text_color(gpui_kit::white())
             .child(
                 drag_region(div().id("app-bar-brand"))

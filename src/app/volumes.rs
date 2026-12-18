@@ -36,9 +36,7 @@ use rusker_desktop::{
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 
-use super::{
-    await_engine, brand_color, form_field, list_action_button, Page, PointerCursor as _, RuskerApp,
-};
+use super::{await_engine, form_field, list_action_button, Page, PointerCursor as _, RuskerApp};
 use crate::ui::{
     button, confirmation_footer, detail_row, empty_state, muted, page_header, section_panel,
 };
@@ -922,7 +920,7 @@ impl RuskerApp {
         } else {
             t!("volumes.status.in_use", count = users.len()).into_owned()
         };
-        let accent = brand_color(cx);
+        let accent = cx.theme().primary;
         let delete_name = volume.name.clone();
         let import_name = volume.name.clone();
         let empty_name = volume.name.clone();
@@ -1250,7 +1248,7 @@ impl RuskerApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.volumes.tab == tab;
-        let accent = brand_color(cx);
+        let accent = cx.theme().primary;
         div()
             .id(SharedString::from(format!("volume-tab-{}", tab as u8)))
             .pb_2()

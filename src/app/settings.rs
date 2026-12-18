@@ -20,7 +20,7 @@ use gpui_kit::{
     },
     div, ease_out_quint,
     prelude::FluentBuilder as _,
-    px, rgb, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div,
+    px, Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div,
     Entity, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Pixels,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     Window,
@@ -37,8 +37,8 @@ use rusker_desktop::{
 };
 
 use super::{
-    apply_theme, await_runtime_host, brand_color, callout, form_field, CalloutKind,
-    PointerCursor as _, RuntimeOperation, RuskerApp,
+    apply_theme, await_runtime_host, callout, form_field, CalloutKind, PointerCursor as _,
+    RuntimeOperation, RuskerApp,
 };
 use crate::ui::{button, detail_row, muted};
 
@@ -1253,7 +1253,7 @@ impl RuskerApp {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(self.loading_ring(px(40.), Some(brand_color(cx))))
+            .child(self.loading_ring(px(40.), Some(cx.theme().primary)))
             .child(
                 div()
                     .text_base()
@@ -1355,11 +1355,7 @@ impl RuskerApp {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let accent = if cx.theme().mode.is_dark() {
-            rgb(0x60A5FA).into()
-        } else {
-            brand_color(cx)
-        };
+        let accent = cx.theme().primary;
         let muted = cx.theme().muted_foreground;
         let item = div()
             .id(("settings-nav", index))
