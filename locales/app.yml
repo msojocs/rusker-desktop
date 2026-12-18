@@ -29,9 +29,6 @@ app.placeholder.http_proxy:
 app.placeholder.https_proxy:
   en: Usually the same as the HTTP proxy
   zh-CN: 通常与 HTTP 代理地址相同
-app.placeholder.container_http_proxy:
-  en: "e.g. http://192.168.1.10:7890"
-  zh-CN: 例如：http://192.168.1.10:7890
 app.placeholder.subnet:
   en: "%{subnet} (Docker default)"
   zh-CN: "%{subnet}（Docker 默认）"
@@ -47,6 +44,9 @@ app.page.images:
 app.page.volumes:
   en: "Volumes"
   zh-CN: "卷"
+app.page.container_proxy:
+  en: "Container proxy"
+  zh-CN: "容器代理"
 app.page.settings:
   en: "Settings"
   zh-CN: "设置"
@@ -173,9 +173,6 @@ app.error.move_disk_failed:
 app.notice.settings_saved:
   en: "Settings saved"
   zh-CN: "设置已保存"
-app.error.saved_but:
-  en: "Settings saved, but %{error}"
-  zh-CN: "设置已保存，但%{error}"
 app.notice.settings_saved_external:
   en: "Settings saved. The current Engine is not managed by Rusker (not Windows, or DOCKER_HOST is set). Export the Engine JSON and apply it on that Engine."
   zh-CN: "设置已保存。当前 Engine 不由 Rusker 管理（非 Windows 或设置了 DOCKER_HOST），请导出 Engine JSON 并在该 Engine 上应用"
@@ -722,18 +719,6 @@ app.proxy.export:
 app.proxy.export_path:
   en: "Export to: %{path}"
   zh-CN: "导出到：%{path}"
-app.proxy.container_title:
-  en: "Container proxy"
-  zh-CN: "容器代理"
-app.proxy.container_hint:
-  en: "Proxy for outbound traffic from running containers, passed to new containers as the HTTP_PROXY / HTTPS_PROXY / NO_PROXY environment variables."
-  zh-CN: "运行中容器的出站流量使用的代理，新建容器时以 HTTP_PROXY / HTTPS_PROXY / NO_PROXY 环境变量传入。"
-app.proxy.new_containers_only:
-  en: "Only applies to new containers"
-  zh-CN: "仅对新建容器生效"
-app.proxy.new_containers_body:
-  en: "Applying writes proxies.default in the Docker client config %{path} (preserving other settings), so docker run / docker build pass the proxy automatically; existing containers must be recreated. Inside a container, 127.0.0.1 refers to the container itself, so use the host's LAN address."
-  zh-CN: "应用后写入 Docker 客户端配置 %{path} 的 proxies.default（保留其他配置），docker run / docker build 会自动传入代理；已有容器需重新创建。容器内的 127.0.0.1 指向容器自身，请使用宿主机的局域网地址。"
 app.lan.mirrored:
   en: "WSL uses mirrored networking: published ports appear directly on the Windows network, and LAN devices can reach them via this machine's IP."
   zh-CN: "WSL 使用镜像网络：已发布端口直接出现在 Windows 网络上，局域网设备可通过本机 IP 访问。"
@@ -860,12 +845,6 @@ app.proxy.none:
 app.proxy.current:
   en: "Currently in effect: HTTP %{http} · HTTPS %{https} · Bypass %{no_proxy}"
   zh-CN: "当前生效：HTTP %{http} · HTTPS %{https} · 不使用代理 %{no_proxy}"
-app.error.client_config_dir:
-  en: "Could not determine the Docker client config directory; the container proxy only applies to containers created by Rusker"
-  zh-CN: "无法确定 Docker 客户端配置目录，容器代理仅对 Rusker 创建的容器生效"
-app.error.write_client_proxy:
-  en: "Failed to write the container proxy to %{path}: %{error}"
-  zh-CN: "写入容器代理到 %{path} 失败：%{error}"
 app.list_separator:
   en: ", "
   zh-CN: "、"

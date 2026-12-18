@@ -19,6 +19,7 @@
 //! when stdin closes, i.e. when the backend goes away.
 
 mod docker_api;
+mod tproxy;
 
 use std::{
     collections::HashMap,
@@ -299,6 +300,15 @@ fn listen(port: u16) -> TcpListener {
 }
 
 fn main() {
+    // Transparent proxy for containers (eBPF); see `tproxy`. Independent of
+    // the HTTP relay instance below, with its own PID file.
+    if std::env::args().nth(1).as_deref() == Some("--tproxy") {
+        let engine_port = std::env::args()
+            .nth(2)
+            .and_then(|arg| arg.parse::<u16>().ok())
+            .unwrap_or(23128);
+        tproxy::run(engine_port);
+    }
     // No listener/PID file in Docker API mode: HTTP proxy instances must not
     // terminate this independent reverse relay (or vice versa).
     if std::env::args().nth(1).as_deref() == Some("--docker-api") {

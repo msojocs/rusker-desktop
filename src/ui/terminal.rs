@@ -198,10 +198,10 @@ impl TerminalView {
         let cols = usize::from(cols.get());
         let rel_x = f32::from(position.x - origin.x);
         let rel_y = f32::from(position.y - origin.y);
-        let col = ((rel_x / width).floor() as isize).clamp(0, cols.saturating_sub(1) as isize)
+        let col =
+            ((rel_x / width).floor() as isize).clamp(0, cols.saturating_sub(1) as isize) as usize;
+        let row = ((rel_y / LINE_HEIGHT).floor() as isize).clamp(0, rows.saturating_sub(1) as isize)
             as usize;
-        let row = ((rel_y / LINE_HEIGHT).floor() as isize)
-            .clamp(0, rows.saturating_sub(1) as isize) as usize;
         let abs_row = screen.scrollback_len() - screen.scrollback() + row;
         Some((abs_row, col))
     }
@@ -601,8 +601,7 @@ impl Render for TerminalView {
                                 }
                                 let selected = selection.is_some_and(|(start, end)| {
                                     let col_idx = usize::from(col);
-                                    let cell_end_col =
-                                        col_idx + usize::from(cell.is_wide());
+                                    let cell_end_col = col_idx + usize::from(cell.is_wide());
                                     (abs_row, cell_end_col) >= start && (abs_row, col_idx) <= end
                                 });
                                 let caret = focused
@@ -847,9 +846,8 @@ impl Render for TerminalView {
                                     .icon(IconName::Copy)
                                     .tooltip(t!("ui.copy_output"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let text = this
-                                            .selected_text()
-                                            .unwrap_or_else(|| this.contents());
+                                        let text =
+                                            this.selected_text().unwrap_or_else(|| this.contents());
                                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                                     })),
                             )
@@ -1015,11 +1013,7 @@ fn find_terminal_matches(screen: &vt100::Screen, pattern: &regex::Regex) -> Vec<
         .collect()
 }
 
-fn extract_selection(
-    screen: &vt100::Screen,
-    start: (usize, usize),
-    end: (usize, usize),
-) -> String {
+fn extract_selection(screen: &vt100::Screen, start: (usize, usize), end: (usize, usize)) -> String {
     let (start, end) = if start <= end {
         (start, end)
     } else {
@@ -1362,24 +1356,15 @@ mod tests {
         parser.process("first line\r\n你好 world\r\nabcdefghijkl".as_bytes());
         // History has 1 row ("first line"), viewport has 3 rows ("你好 world", "abcdefghij", "kl").
         assert_eq!(parser.screen().scrollback_len(), 1);
-        assert_eq!(
-            extract_selection(parser.screen(), (0, 6), (0, 9)),
-            "line"
-        );
+        assert_eq!(extract_selection(parser.screen(), (0, 6), (0, 9)), "line");
         // Reverse selection across history and wide characters (landing mid-wide-char).
-        assert_eq!(
-            extract_selection(parser.screen(), (1, 3), (1, 1)),
-            "你好"
-        );
+        assert_eq!(extract_selection(parser.screen(), (1, 3), (1, 1)), "你好");
         assert_eq!(
             extract_selection(parser.screen(), (0, 6), (1, 9)),
             "line\n你好 world"
         );
         // Soft-wrapped line joins without inserting a newline.
-        assert_eq!(
-            extract_selection(parser.screen(), (2, 7), (3, 1)),
-            "hijkl"
-        );
+        assert_eq!(extract_selection(parser.screen(), (2, 7), (3, 1)), "hijkl");
         // Live viewport scrollback offset is not mutated.
         assert_eq!(parser.screen().scrollback(), 0);
         // Double-click word selection respects wide chars and whitespace boundaries.

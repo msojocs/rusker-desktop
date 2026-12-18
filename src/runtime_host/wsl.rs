@@ -35,9 +35,10 @@ use super::{
     data_disk,
     engine_proxy::{self, EngineProxyState},
     lan_forward::LanForwardStatus,
+    transparent_proxy::{ProxyConnections, TransparentProxyState},
     RuntimeHostError,
 };
-use crate::settings::{DockerProxySettings, NetworkSettings};
+use crate::settings::{DockerProxySettings, NetworkSettings, TransparentProxySettings};
 
 pub const MANAGED_DISTRO_NAME: &str = "rusker";
 /// Windows-side endpoint, served by the in-app proxy (like Docker Desktop's
@@ -332,6 +333,8 @@ pub struct WslHost {
     /// Proxy settings served by the Engine proxy relay (see
     /// `engine_proxy`); dockerd itself always points at the relay.
     engine_proxy: Arc<EngineProxyState>,
+    /// Container transparent proxy (see `transparent_proxy`).
+    transparent_proxy: Arc<TransparentProxyState>,
     /// Desired network keys ([`ENGINE_NETWORK_KEYS`]) of `daemon.json`.
     engine_network: Arc<Mutex<Map<String, Value>>>,
     saver: Arc<ResourceSaver>,
@@ -368,6 +371,9 @@ impl WslHost {
             session: Arc::default(),
             proxy: Arc::default(),
             engine_proxy: Arc::default(),
+            transparent_proxy: Arc::new(TransparentProxyState::with_notifier(
+                status_changed.clone(),
+            )),
             engine_network: Arc::default(),
             saver: Arc::new(ResourceSaver::with_notifier(status_changed.clone())),
             lan_forward: Arc::new(LanForwardStatus::with_notifier(status_changed.clone())),
@@ -691,6 +697,36 @@ impl WslHost {
         self.engine_proxy.clone()
     }
 
+    /// Starts, updates or stops the container transparent proxy; takes
+    /// effect immediately, without restarting dockerd or containers. Its
+    /// proxy servers are used by the Windows side of the Engine relay.
+    pub fn set_transparent_proxy(&self, settings: &TransparentProxySettings) {
+        self.engine_proxy.configure_servers(&settings.servers);
+        self.transparent_proxy.configure(settings);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn transparent_proxy_state(&self) -> Arc<TransparentProxyState> {
+        self.transparent_proxy.clone()
+    }
+
+    /// Whether the transparent proxy is running, and its last error.
+    pub fn transparent_proxy_status(&self) -> (bool, Option<String>) {
+        (
+            self.transparent_proxy.is_active(),
+            self.transparent_proxy.error(),
+        )
+    }
+
+    /// Connections the transparent proxy relays now and recently closed.
+    pub fn transparent_proxy_connections(&self) -> ProxyConnections {
+        self.transparent_proxy.connections()
+    }
+
+    pub fn clear_transparent_proxy_connections(&self) {
+        self.transparent_proxy.clear_connections();
+    }
+
     fn desired_proxies(&self) -> Map<String, Value> {
         engine_proxy::daemon_proxies()
     }
@@ -889,6 +925,9 @@ impl WslHost {
             warnings.push(error);
         }
         if let Some(error) = self.engine_proxy.error().filter(|_| session_alive) {
+            warnings.push(error);
+        }
+        if let Some(error) = self.transparent_proxy.error().filter(|_| session_alive) {
             warnings.push(error);
         }
         if installed && running && !engine_ready && !paused {

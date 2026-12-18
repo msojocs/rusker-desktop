@@ -41,7 +41,9 @@ gpui_kit::assets::icon_assets!(
         ExternalLink,
         TriangleAlert,
         CircleQuestionMark,
-        Trash
+        Trash,
+        Link,
+        Waypoints
     ]
 );
 

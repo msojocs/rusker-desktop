@@ -389,3 +389,24 @@ runtime_host.action.check_distro_directory:
 runtime_host.action.create_distro_directory:
   en: "Create dedicated distribution directory"
   zh-CN: "创建专用发行版目录"
+runtime_host.error.tproxy_start:
+  en: "Failed to start the container transparent proxy: %{error}"
+  zh-CN: "无法启动容器透明代理：%{error}"
+runtime_host.error.tproxy_failed:
+  en: "Container transparent proxy: %{detail}"
+  zh-CN: "容器透明代理：%{detail}"
+runtime_host.error.tproxy_unexpected_exit:
+  en: "The container transparent proxy exited unexpectedly"
+  zh-CN: "容器透明代理意外退出"
+runtime_host.error.tproxy_exited:
+  en: "The container transparent proxy exited: %{stderr}"
+  zh-CN: "容器透明代理退出：%{stderr}"
+runtime_host.error.socks_auth_method:
+  en: "The SOCKS5 proxy refused the authentication method"
+  zh-CN: "SOCKS5 代理不接受该认证方式"
+runtime_host.error.socks_auth_failed:
+  en: "SOCKS5 proxy authentication failed"
+  zh-CN: "SOCKS5 代理认证失败"
+runtime_host.error.socks_connect_failed:
+  en: "The SOCKS5 proxy could not connect (code %{code})"
+  zh-CN: "SOCKS5 代理连接目标失败（错误码 %{code}）"

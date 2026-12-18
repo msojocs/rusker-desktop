@@ -30,9 +30,9 @@ use rusker_desktop::{
         same_path, validate_daemon_config, ProxyApplyOutcome, MANAGED_DOCKER_HOST, WSL_DOCKER_HOST,
     },
     settings::{
-        apply_client_proxy, docker_client_config_path, AppSettings, DockerProxySettings,
-        LanguagePreference, NetworkingMode, PortBinding, ProxyMode, ResolvedProxy, SettingsStore,
-        ThemePreference, DEFAULT_DOCKER_SUBNET, RESOURCE_SAVER_MAX_SECS, RESOURCE_SAVER_MIN_SECS,
+        AppSettings, DockerProxySettings, LanguagePreference, NetworkingMode, PortBinding,
+        ProxyMode, ResolvedProxy, SettingsStore, ThemePreference, DEFAULT_DOCKER_SUBNET,
+        RESOURCE_SAVER_MAX_SECS, RESOURCE_SAVER_MIN_SECS,
     },
 };
 
@@ -113,9 +113,6 @@ pub(super) struct SettingsUiState {
     http_proxy_input: Entity<InputState>,
     https_proxy_input: Entity<InputState>,
     no_proxy_input: Entity<InputState>,
-    container_http_proxy_input: Entity<InputState>,
-    container_https_proxy_input: Entity<InputState>,
-    container_no_proxy_input: Entity<InputState>,
     /// Network section: IPv4 subnet of the default bridge.
     network_subnet_input: Entity<InputState>,
     /// Docker Engine section: `daemon.json` without `proxies`.
@@ -146,15 +143,6 @@ impl SettingsUiState {
         let no_proxy_input = cx.new(|cx| {
             InputState::new(window, cx).default_value(settings.docker_proxy.no_proxy.clone())
         });
-        let container_http_proxy_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(settings.container_proxy.http_proxy.clone())
-        });
-        let container_https_proxy_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(settings.container_proxy.https_proxy.clone())
-        });
-        let container_no_proxy_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(settings.container_proxy.no_proxy.clone())
-        });
         let network_subnet_input =
             cx.new(|cx| InputState::new(window, cx).default_value(settings.network.subnet.clone()));
         let daemon_editor = cx.new(|cx| {
@@ -178,9 +166,6 @@ impl SettingsUiState {
             &http_proxy_input,
             &https_proxy_input,
             &no_proxy_input,
-            &container_http_proxy_input,
-            &container_https_proxy_input,
-            &container_no_proxy_input,
             &network_subnet_input,
         ] {
             subscriptions.push(cx.subscribe_in(input, window, |_, _, event, _, cx| {
@@ -242,9 +227,6 @@ impl SettingsUiState {
             http_proxy_input,
             https_proxy_input,
             no_proxy_input,
-            container_http_proxy_input,
-            container_https_proxy_input,
-            container_no_proxy_input,
             network_subnet_input,
             daemon_editor,
             daemon_loaded: None,
@@ -263,18 +245,6 @@ impl SettingsUiState {
             (&self.http_proxy_input, t!("app.placeholder.http_proxy")),
             (&self.https_proxy_input, t!("app.placeholder.https_proxy")),
             (&self.no_proxy_input, "localhost,127.0.0.1,::1".into()),
-            (
-                &self.container_http_proxy_input,
-                t!("app.placeholder.container_http_proxy"),
-            ),
-            (
-                &self.container_https_proxy_input,
-                t!("app.placeholder.https_proxy"),
-            ),
-            (
-                &self.container_no_proxy_input,
-                "localhost,127.0.0.1,::1".into(),
-            ),
             (&self.network_subnet_input, subnet),
         ] {
             let placeholder = SharedString::from(placeholder.into_owned());
@@ -384,30 +354,6 @@ impl RuskerApp {
         }
     }
 
-    fn container_proxy_draft(&self, cx: &App) -> DockerProxySettings {
-        DockerProxySettings {
-            mode: self.settings_ui.draft.container_proxy.mode,
-            http_proxy: self
-                .settings_ui
-                .container_http_proxy_input
-                .read(cx)
-                .value()
-                .to_string(),
-            https_proxy: self
-                .settings_ui
-                .container_https_proxy_input
-                .read(cx)
-                .value()
-                .to_string(),
-            no_proxy: self
-                .settings_ui
-                .container_no_proxy_input
-                .read(cx)
-                .value()
-                .to_string(),
-        }
-    }
-
     /// The settings as currently edited, normalized but not validated.
     fn collect_settings(&self, cx: &App) -> Result<AppSettings, String> {
         let threshold = self
@@ -420,7 +366,6 @@ impl RuskerApp {
             .map_err(|_| t!("app.error.threshold_integer").to_string())?;
         let mut candidate = self.settings_ui.draft.clone();
         candidate.docker_proxy = self.proxy_draft(cx);
-        candidate.container_proxy = self.container_proxy_draft(cx);
         candidate.resource_saver.threshold_secs = threshold;
         candidate.network.subnet = self
             .settings_ui
@@ -507,18 +452,6 @@ impl RuskerApp {
                 saved.docker_proxy.no_proxy.clone(),
             ),
             (
-                &self.settings_ui.container_http_proxy_input,
-                saved.container_proxy.http_proxy.clone(),
-            ),
-            (
-                &self.settings_ui.container_https_proxy_input,
-                saved.container_proxy.https_proxy.clone(),
-            ),
-            (
-                &self.settings_ui.container_no_proxy_input,
-                saved.container_proxy.no_proxy.clone(),
-            ),
-            (
                 &self.settings_ui.saver_threshold_input,
                 saved.resource_saver.threshold_secs.to_string(),
             ),
@@ -588,9 +521,6 @@ impl RuskerApp {
             apply_engine_config: self.manages_engine(),
         };
 
-        let container_proxy_changed = candidate.container_proxy != self.settings.container_proxy
-            || follows_other_proxy(candidate.container_proxy.mode);
-
         if !plan.needs_runtime() {
             self.settings_ui.applying = true;
             self.settings_ui.error = None;
@@ -599,21 +529,13 @@ impl RuskerApp {
             self._runtime_task = Some(cx.spawn(async move |this, cx| {
                 let save_outcome = cx
                     .background_executor()
-                    .spawn(async move {
-                        store.save(&to_save).map_err(|e| e.to_string())?;
-                        let proxy_err = if container_proxy_changed {
-                            sync_container_proxy(&to_save).err()
-                        } else {
-                            None
-                        };
-                        Ok::<_, String>(proxy_err)
-                    })
+                    .spawn(async move { store.save(&to_save).map_err(|e| e.to_string()) })
                     .await;
                 _ = this.update(cx, |this, cx| {
                     this.settings_ui.applying = false;
                     match save_outcome {
-                        Ok(proxy_err) => {
-                            this.apply_saved_settings_in_memory(candidate, None, proxy_err);
+                        Ok(()) => {
+                            this.apply_saved_settings_in_memory(candidate, None);
                             this.settings_ui.notice =
                                 Some(t!("app.notice.settings_saved_external").into());
                         }
@@ -760,29 +682,17 @@ impl RuskerApp {
                 }
             }
 
-            // Persist settings and sync container proxy off the UI thread.
+            // Persist settings off the UI thread.
             let to_save = candidate.clone();
             let save_outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    store.save(&to_save).map_err(|e| e.to_string())?;
-                    let proxy_err = if container_proxy_changed {
-                        sync_container_proxy(&to_save).err()
-                    } else {
-                        None
-                    };
-                    Ok::<_, String>(proxy_err)
-                })
+                .spawn(async move { store.save(&to_save).map_err(|e| e.to_string()) })
                 .await;
 
             let saved = this
                 .update(cx, |this, cx| match save_outcome {
-                    Ok(proxy_err) => {
-                        this.apply_saved_settings_in_memory(
-                            candidate.clone(),
-                            warning.take(),
-                            proxy_err,
-                        );
+                    Ok(()) => {
+                        this.apply_saved_settings_in_memory(candidate.clone(), warning.take());
                         if !plan.apply_engine_config {
                             this.runtime_busy = None;
                             this.settings_ui.applying = false;
@@ -868,12 +778,7 @@ impl RuskerApp {
 
     /// Updates in-memory state and live runtime parameters after settings have
     /// been saved on a background thread.
-    fn apply_saved_settings_in_memory(
-        &mut self,
-        candidate: AppSettings,
-        warning: Option<String>,
-        proxy_sync_error: Option<String>,
-    ) {
+    fn apply_saved_settings_in_memory(&mut self, candidate: AppSettings, warning: Option<String>) {
         if let Some(host) = &self.runtime_host {
             host.set_resource_saver(&candidate.resource_saver);
             host.set_host_networking(candidate.network.host_networking);
@@ -882,8 +787,7 @@ impl RuskerApp {
         self.settings = candidate.clone();
         self.settings_ui.draft = candidate;
         self.settings_ui.warning = warning;
-        self.settings_ui.error =
-            proxy_sync_error.map(|error| t!("app.error.saved_but", error = error).into());
+        self.settings_ui.error = None;
         self.settings_ui.notice = Some(t!("app.notice.settings_saved").into());
     }
 
@@ -1809,7 +1713,7 @@ impl RuskerApp {
             })
             .when(mode == ProxyMode::System, |this| {
                 this.child(proxy_summary(
-                    &self.settings_ui.draft.docker_proxy.resolve(None),
+                    &self.settings_ui.draft.docker_proxy.resolve(),
                     cx,
                 ))
             })
@@ -1859,62 +1763,6 @@ impl RuskerApp {
                         .child(muted(t!("app.proxy.export_path", path = export_path), cx)),
                 )
             })
-            .child(div().my_2().h(px(1.)).bg(cx.theme().border))
-            .child(self.render_container_proxy_settings(cx))
-    }
-
-    /// Docker Desktop's "Containers proxy": outbound traffic from containers.
-    fn render_container_proxy_settings(&self, cx: &mut Context<Self>) -> Div {
-        let config_path = docker_client_config_path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| t!("app.not_available").into());
-        let mode = self.settings_ui.draft.container_proxy.mode;
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(proxy_heading(
-                t!("app.proxy.container_title"),
-                self.proxy_mode_select(
-                    "container-proxy-mode",
-                    mode,
-                    &ProxyMode::CONTAINER,
-                    |settings| &mut settings.container_proxy.mode,
-                    cx,
-                ),
-                cx,
-            ))
-            .child(muted(t!("app.proxy.container_hint"), cx))
-            .when(mode == ProxyMode::Manual, |this| {
-                this.child(proxy_fields(
-                    [
-                        &self.settings_ui.container_http_proxy_input,
-                        &self.settings_ui.container_https_proxy_input,
-                        &self.settings_ui.container_no_proxy_input,
-                    ],
-                    cx,
-                ))
-            })
-            .when(follows_other_proxy(mode), |this| {
-                // Resolved against the edited Engine proxy, so "same as host"
-                // previews what applying would give.
-                let engine = DockerProxySettings {
-                    mode: self.settings_ui.draft.docker_proxy.mode,
-                    ..self.proxy_draft(cx)
-                };
-                let resolved = self
-                    .settings_ui
-                    .draft
-                    .container_proxy
-                    .resolve(Some(&engine));
-                this.child(proxy_summary(&resolved, cx))
-            })
-            .child(callout(
-                CalloutKind::Info,
-                t!("app.proxy.new_containers_only"),
-                muted(t!("app.proxy.new_containers_body", path = config_path), cx),
-                cx,
-            ))
     }
 
     /// Docker Desktop-style proxy mode drop-down.
@@ -2227,29 +2075,6 @@ fn proxy_summary(proxy: &ResolvedProxy, cx: &App) -> Div {
         .border_l_2()
         .border_color(cx.theme().border)
         .child(muted(text, cx))
-}
-
-/// Proxy modes whose addresses come from somewhere else and can change
-/// without the setting itself changing.
-pub(super) fn follows_other_proxy(mode: ProxyMode) -> bool {
-    matches!(mode, ProxyMode::System | ProxyMode::SameAsHost)
-}
-
-/// Writes the container proxy into the Docker CLI's `config.json`
-/// (`proxies.default`), so `docker run` / `docker build` pass it on.
-/// Containers created from Rusker get the variables directly.
-pub(super) fn sync_container_proxy(settings: &AppSettings) -> Result<(), String> {
-    let path = docker_client_config_path().ok_or_else(|| t!("app.error.client_config_dir"))?;
-    apply_client_proxy(&path, &settings.container_proxy_resolved())
-        .map(|_| ())
-        .map_err(|error| {
-            t!(
-                "app.error.write_client_proxy",
-                path = path.display().to_string(),
-                error = error
-            )
-            .to_string()
-        })
 }
 
 pub(super) fn settings_label(text: impl Into<SharedString>, cx: &App) -> Div {

@@ -1,3 +1,8 @@
+## Unreleased
+- feat: 容器透明代理（eBPF，实验性）：fake-ip DNS + cgroup 钩子接管容器流量，无需环境变量，运行中即时生效；出口复用 Engine 代理通道
+- feat: 左侧新增“容器代理”页面（参照 Proxifier）：实时连接列表（容器、目标、规则、动作、流量与速度），添加/编辑代理服务器（HTTP、HTTPS、SOCKS5，可选认证）与有序代理规则（容器、目标主机、端口 → 直连/阻止/指定代理）
+- refactor: 移除设置页中以 HTTP_PROXY 等环境变量注入的“容器代理”，容器代理统一使用左侧“容器代理”页面；不再写入 Docker 客户端配置 `config.json` 的 `proxies.default`，旧版本写入的该项需手动删除
+
 ## v0.2.4 / 2026-12-16
 - feat: 容器导入支持 /var/run/docker.sock（DooD）挂载
 - feat: 更新检查改为无限流直读清单并支持镜像回退

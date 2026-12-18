@@ -12,6 +12,10 @@ use serde_json::{json, Map, Value};
 use thiserror::Error;
 use url::Url;
 
+use crate::tproxy_rules::{
+    parse_containers, parse_ports, parse_targets, Action, ErrorKind as RuleErrorKind,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
@@ -37,8 +41,6 @@ impl ThemePreference {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProxyMode {
-    /// Containers only: whatever the Engine (host) proxy resolves to.
-    SameAsHost,
     /// The operating system's proxy, read when it is applied.
     System,
     #[default]
@@ -48,11 +50,9 @@ pub enum ProxyMode {
 
 impl ProxyMode {
     pub const ENGINE: [Self; 3] = [Self::System, Self::None, Self::Manual];
-    pub const CONTAINER: [Self; 4] = [Self::SameAsHost, Self::System, Self::None, Self::Manual];
 
     pub fn label(self) -> String {
         match self {
-            Self::SameAsHost => t!("settings.proxy_mode.same_as_host"),
             Self::System => t!("settings.proxy_mode.system"),
             Self::None => t!("settings.proxy_mode.none"),
             Self::Manual => t!("settings.proxy_mode.manual"),
@@ -133,29 +133,6 @@ impl ResolvedProxy {
     pub fn engine_proxies(&self) -> Map<String, Value> {
         self.to_map(["http-proxy", "https-proxy", "no-proxy"])
     }
-
-    /// The `proxies.default` object of the Docker CLI's `config.json`. The
-    /// CLI injects it into containers it creates and into builds as
-    /// `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`.
-    pub fn client_proxies(&self) -> Map<String, Value> {
-        self.to_map(["httpProxy", "httpsProxy", "noProxy"])
-    }
-
-    /// Environment variables for a new container, upper- and lowercase
-    /// like the Docker CLI sets them.
-    pub fn container_env(&self) -> Vec<String> {
-        if self.is_empty() {
-            return Vec::new();
-        }
-        let mut env = Vec::new();
-        for (name, value) in self.fields() {
-            if !value.is_empty() {
-                env.push(format!("{name}={value}"));
-                env.push(format!("{}={value}", name.to_ascii_lowercase()));
-            }
-        }
-        env
-    }
 }
 
 impl DockerProxySettings {
@@ -172,9 +149,9 @@ impl DockerProxySettings {
         Ok(())
     }
 
-    /// The addresses this setting stands for right now. `host` is what
-    /// "same as host proxy" refers to; the system proxy is read on each call.
-    pub fn resolve(&self, host: Option<&DockerProxySettings>) -> ResolvedProxy {
+    /// The addresses this setting stands for right now; the system proxy is
+    /// read on each call.
+    pub fn resolve(&self) -> ResolvedProxy {
         match self.mode {
             ProxyMode::None => ResolvedProxy::default(),
             ProxyMode::Manual => {
@@ -186,16 +163,12 @@ impl DockerProxySettings {
                 }
             }
             ProxyMode::System => system_proxy(),
-            ProxyMode::SameAsHost => host
-                .filter(|host| host.mode != ProxyMode::SameAsHost)
-                .map(|host| host.resolve(None))
-                .unwrap_or_default(),
         }
     }
 
     /// The Engine's `proxies` object for `daemon.json` (empty for no proxy).
     pub fn engine_proxies(&self) -> Map<String, Value> {
-        self.resolve(None).engine_proxies()
+        self.resolve().engine_proxies()
     }
 
     pub fn engine_config_fragment(&self) -> String {
@@ -452,6 +425,384 @@ fn parse_ipv4_subnet(value: &str) -> Result<(Ipv4Addr, u8), String> {
     Ok((network, prefix))
 }
 
+/// Protocol of a proxy server used by the container transparent proxy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocol {
+    /// HTTP proxy, tunnels with `CONNECT` (Proxifier's "HTTPS").
+    #[default]
+    Http,
+    /// Like [`Self::Http`], TLS to the proxy itself.
+    Https,
+    Socks5,
+}
+
+impl ProxyProtocol {
+    pub const ALL: [Self; 3] = [Self::Http, Self::Https, Self::Socks5];
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+            Self::Socks5 => "SOCKS5",
+        }
+        .into()
+    }
+
+    fn scheme(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+            Self::Socks5 => "socks5",
+        }
+    }
+}
+
+/// A proxy server that rules of the container transparent proxy can use.
+/// Reached from Windows, so `127.0.0.1` is the Windows host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyServer {
+    /// Stable ID referenced by rules; never reused within a settings file.
+    pub id: u32,
+    pub protocol: ProxyProtocol,
+    pub host: String,
+    pub port: u16,
+    /// Optional authentication (HTTP Basic or SOCKS5 user/password).
+    pub username: String,
+    pub password: String,
+}
+
+impl ProxyServer {
+    /// `host:port`, as shown in lists.
+    pub fn address(&self) -> String {
+        let host = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if host.contains(':') {
+            format!("[{}]:{}", host, self.port)
+        } else {
+            format!("{}:{}", host, self.port)
+        }
+    }
+
+    /// `scheme://[user:password@]host:port`, as the Engine relay uses it.
+    pub fn url(&self) -> String {
+        let Ok(mut url) = Url::parse(&format!("{}://{}", self.protocol.scheme(), self.address()))
+        else {
+            return String::new();
+        };
+        if !self.username.is_empty() {
+            let _ = url.set_username(&self.username);
+            let _ = url.set_password(Some(&self.password));
+        }
+        url.to_string().trim_end_matches('/').to_string()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let host = self
+            .host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let valid_host = !host.is_empty()
+            && host.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':')
+            });
+        if !valid_host {
+            return Err(t!("settings.error.proxy_server_host", host = self.host).into_owned());
+        }
+        if self.port == 0 {
+            return Err(t!("settings.error.proxy_server_port").into_owned());
+        }
+        if self.url().is_empty() {
+            return Err(t!("settings.error.proxy_server_host", host = self.host).into_owned());
+        }
+        Ok(())
+    }
+
+    fn normalized(&self) -> Self {
+        Self {
+            host: self
+                .host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string(),
+            username: self.username.trim().to_string(),
+            ..self.clone()
+        }
+    }
+}
+
+/// What a proxification rule does with matching connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleAction {
+    #[default]
+    Direct,
+    Block,
+    /// Through the proxy server with this ID.
+    Proxy(u32),
+}
+
+impl RuleAction {
+    fn helper_action(self) -> Action {
+        match self {
+            Self::Direct => Action::Direct,
+            Self::Block => Action::Block,
+            Self::Proxy(id) => Action::Proxy(id),
+        }
+    }
+
+    /// Display text: "Direct", "Block" or "Proxy SOCKS5 127.0.0.1:1080".
+    pub fn label(self, servers: &[ProxyServer]) -> String {
+        match self {
+            Self::Direct => t!("settings.rule_action.direct").into_owned(),
+            Self::Block => t!("settings.rule_action.block").into_owned(),
+            Self::Proxy(id) => match servers.iter().find(|server| server.id == id) {
+                Some(server) => t!(
+                    "settings.rule_action.proxy",
+                    protocol = server.protocol.label(),
+                    address = server.address()
+                )
+                .into_owned(),
+                None => t!("settings.rule_action.missing_server").into_owned(),
+            },
+        }
+    }
+}
+
+/// One proxification rule. Empty condition fields mean "any"; see
+/// `tproxy_rules` for their syntax.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyRule {
+    pub name: String,
+    pub enabled: bool,
+    /// Container names, `;`-separated, `*`/`?` wildcards.
+    pub containers: String,
+    /// Host patterns, addresses, CIDRs and ranges, `;`-separated.
+    pub targets: String,
+    /// Ports and port ranges, `;`-separated.
+    pub ports: String,
+    pub action: RuleAction,
+}
+
+impl Default for ProxyRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            containers: String::new(),
+            targets: String::new(),
+            ports: String::new(),
+            action: RuleAction::Direct,
+        }
+    }
+}
+
+impl ProxyRule {
+    /// Checks the condition fields; the error names the offending field.
+    pub fn validate(&self, servers: &[ProxyServer]) -> Result<(), String> {
+        let rule_error = |kind: RuleErrorKind| -> String {
+            match kind {
+                RuleErrorKind::InvalidContainer(value) => {
+                    t!("settings.error.rule_container", value = value)
+                }
+                RuleErrorKind::InvalidTarget(value) => {
+                    t!("settings.error.rule_target", value = value)
+                }
+                RuleErrorKind::InvalidPort(value) => t!("settings.error.rule_port", value = value),
+                RuleErrorKind::Syntax | RuleErrorKind::UnknownAction(_) => {
+                    t!("settings.error.rule_syntax")
+                }
+            }
+            .into_owned()
+        };
+        parse_containers(&self.containers).map_err(rule_error)?;
+        parse_targets(&self.targets).map_err(rule_error)?;
+        parse_ports(&self.ports).map_err(rule_error)?;
+        validate_action(self.action, servers)
+    }
+
+    /// Fields as `;`-separated lists without tabs or newlines.
+    fn normalized(&self) -> Self {
+        fn list(text: &str) -> String {
+            text.split([';', ',', '\t', '\n', '\r'])
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
+        Self {
+            name: self.name.trim().replace(['\t', '\n', '\r'], " "),
+            enabled: self.enabled,
+            containers: list(&self.containers),
+            targets: list(&self.targets),
+            ports: list(&self.ports),
+            action: self.action,
+        }
+    }
+}
+
+fn validate_action(action: RuleAction, servers: &[ProxyServer]) -> Result<(), String> {
+    match action {
+        RuleAction::Proxy(id) if !servers.iter().any(|server| server.id == id) => {
+            Err(t!("settings.error.rule_missing_server").into_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Reads a field written by an older build as its default instead of
+/// failing the whole settings file.
+fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Container transparent proxy (managed WSL2 Engine only), Proxifier
+/// style: proxy servers and an ordered rule list. eBPF hooks in the VM
+/// steer container connections; proxied ones leave through Windows via the
+/// chosen server. Takes effect immediately, for running containers too.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransparentProxySettings {
+    pub enabled: bool,
+    #[serde(deserialize_with = "lenient")]
+    pub servers: Vec<ProxyServer>,
+    #[serde(deserialize_with = "lenient")]
+    pub rules: Vec<ProxyRule>,
+    /// The "Default" rule: connections no other rule matches.
+    #[serde(deserialize_with = "lenient")]
+    pub default_action: RuleAction,
+    /// Highest server ID handed out so far; IDs are never reused, so past
+    /// connections never show a later server.
+    pub last_server_id: u32,
+}
+
+impl TransparentProxySettings {
+    pub fn validate(&self) -> Result<(), String> {
+        for server in &self.servers {
+            server.validate()?;
+        }
+        for (index, rule) in self.rules.iter().enumerate() {
+            rule.validate(&self.servers).map_err(|error| {
+                t!(
+                    "settings.error.tproxy_rule",
+                    rule = rule_title(rule, index),
+                    detail = error
+                )
+                .into_owned()
+            })?;
+        }
+        validate_action(self.default_action, &self.servers)
+    }
+
+    fn normalized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            servers: self.servers.iter().map(ProxyServer::normalized).collect(),
+            rules: self.rules.iter().map(ProxyRule::normalized).collect(),
+            default_action: self.default_action,
+            last_server_id: self.last_server_id,
+        }
+    }
+
+    /// Drops servers and rules that do not validate (a hand-edited file, or
+    /// a rule syntax that became stricter), so the rest of the settings
+    /// still load; rules using a dropped server go with it.
+    fn sanitized(&self) -> Self {
+        let servers: Vec<ProxyServer> = self
+            .servers
+            .iter()
+            .filter(|server| server.validate().is_ok())
+            .cloned()
+            .collect();
+        let rules = self
+            .rules
+            .iter()
+            .filter(|rule| rule.validate(&servers).is_ok())
+            .cloned()
+            .collect();
+        let default_action = match validate_action(self.default_action, &servers) {
+            Ok(()) => self.default_action,
+            Err(_) => RuleAction::Direct,
+        };
+        Self {
+            enabled: self.enabled,
+            servers,
+            rules,
+            default_action,
+            last_server_id: self.last_server_id,
+        }
+    }
+
+    pub fn server(&self, id: u32) -> Option<&ProxyServer> {
+        self.servers.iter().find(|server| server.id == id)
+    }
+
+    /// An ID no server has used yet; record it in `last_server_id` when
+    /// adding the server.
+    pub fn next_server_id(&self) -> u32 {
+        self.servers
+            .iter()
+            .map(|server| server.id)
+            .max()
+            .unwrap_or(0)
+            .max(self.last_server_id)
+            + 1
+    }
+
+    /// Whether a rule (or the default rule) uses the server.
+    pub fn server_in_use(&self, id: u32) -> bool {
+        self.default_action == RuleAction::Proxy(id)
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.action == RuleAction::Proxy(id))
+    }
+
+    /// One configuration block for the VM helper (`rusker-vm-proxy
+    /// --tproxy`): `default`, one `rule` line per enabled rule, `commit`.
+    pub fn helper_config(&self) -> String {
+        let normalized = self.normalized();
+        let mut block = format!(
+            "default {}\n",
+            normalized.default_action.helper_action().to_text()
+        );
+        for (index, rule) in normalized.rules.iter().enumerate() {
+            if rule.enabled {
+                block.push_str(&format!(
+                    "rule {index}\t{}\t{}\t{}\t{}\n",
+                    rule.containers,
+                    rule.targets,
+                    rule.ports,
+                    rule.action.helper_action().to_text()
+                ));
+            }
+        }
+        block.push_str("commit\n");
+        block
+    }
+}
+
+/// The rule's name, or "Rule N" when it has none.
+pub fn rule_title(rule: &ProxyRule, index: usize) -> String {
+    if rule.name.trim().is_empty() {
+        t!("settings.rule_untitled", number = index + 1).into_owned()
+    } else {
+        rule.name.trim().to_string()
+    }
+}
+
 /// UI language. Language names are shown in their own language so they
 /// stay recognizable whatever the current locale is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,31 +834,25 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     pub language: LanguagePreference,
     pub docker_proxy: DockerProxySettings,
-    /// Proxy for outbound traffic from containers (Docker Desktop's
-    /// "Containers proxy").
-    pub container_proxy: DockerProxySettings,
     pub wsl: WslSettings,
     pub resource_saver: ResourceSaverSettings,
     pub vm: VmSettings,
     pub network: NetworkSettings,
+    /// eBPF transparent proxy for containers, routed by domain rules.
+    pub transparent_proxy: TransparentProxySettings,
     /// "Don't ask again" for switching the Docker CLI to the Rusker context.
     pub skip_docker_context_prompt: bool,
 }
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if self.docker_proxy.mode == ProxyMode::SameAsHost {
-            return Err(t!("settings.error.engine_proxy_same_as_host").into_owned());
-        }
         self.docker_proxy
             .validate()
             .map_err(|error| t!("settings.error.engine_proxy", error = error).into_owned())?;
-        self.container_proxy
-            .validate()
-            .map_err(|error| t!("settings.error.container_proxy", error = error).into_owned())?;
         self.resource_saver.validate()?;
         self.vm.validate()?;
-        self.network.validate()
+        self.network.validate()?;
+        self.transparent_proxy.validate()
     }
 
     pub fn normalized(&self) -> Self {
@@ -515,19 +860,13 @@ impl AppSettings {
             theme: self.theme,
             language: self.language,
             docker_proxy: self.docker_proxy.normalized(),
-            container_proxy: self.container_proxy.normalized(),
             wsl: self.wsl.normalized(),
             resource_saver: self.resource_saver.clone(),
             vm: self.vm.normalized(),
             network: self.network.normalized(),
+            transparent_proxy: self.transparent_proxy.normalized(),
             skip_docker_context_prompt: self.skip_docker_context_prompt,
         }
-    }
-
-    /// The container proxy addresses right now ("same as host" follows the
-    /// Engine proxy).
-    pub fn container_proxy_resolved(&self) -> ResolvedProxy {
-        self.container_proxy.resolve(Some(&self.docker_proxy))
     }
 }
 
@@ -573,8 +912,9 @@ impl SettingsStore {
                 ));
             }
         };
-        let settings: AppSettings = serde_json::from_str(&content)
+        let mut settings: AppSettings = serde_json::from_str(&content)
             .map_err(|source| SettingsError::Json { path, source })?;
+        settings.transparent_proxy = settings.transparent_proxy.normalized().sanitized();
         settings.validate().map_err(SettingsError::Validation)?;
         Ok(settings.normalized())
     }
@@ -761,87 +1101,6 @@ pub fn docker_client_config_path() -> Option<PathBuf> {
         return Some(PathBuf::from(directory).join("config.json"));
     }
     directories::UserDirs::new().map(|dirs| dirs.home_dir().join(".docker").join("config.json"))
-}
-
-/// Writes the container proxy into `proxies.default` of the Docker CLI
-/// config at `path`, leaving every other key untouched (an empty object is
-/// removed when the proxy is disabled). Returns whether the file changed.
-pub fn apply_client_proxy(path: &Path, proxy: &ResolvedProxy) -> Result<bool, SettingsError> {
-    let current = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(source) => {
-            return Err(SettingsError::io(
-                t!("settings.action.read_client_config"),
-                path,
-                source,
-            ))
-        }
-    };
-    let Some(updated) = merge_client_proxies(&current, &proxy.client_proxies())
-        .map_err(SettingsError::Validation)?
-    else {
-        return Ok(false);
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| {
-            SettingsError::io(
-                t!("settings.action.create_client_config_dir"),
-                parent,
-                source,
-            )
-        })?;
-    }
-    fs::write(path, updated).map_err(|source| {
-        SettingsError::io(t!("settings.action.write_client_config"), path, source)
-    })?;
-    Ok(true)
-}
-
-/// Returns the new `config.json` text when `proxies.default` must change.
-fn merge_client_proxies(
-    current: &str,
-    desired: &Map<String, Value>,
-) -> Result<Option<String>, String> {
-    let mut document = if current.trim().is_empty() {
-        Map::new()
-    } else {
-        match serde_json::from_str::<Value>(current) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => return Err(t!("settings.error.client_config_not_object").into_owned()),
-            Err(error) => {
-                return Err(t!("settings.error.client_config_invalid", error = error).into_owned())
-            }
-        }
-    };
-    let existing = document
-        .get("proxies")
-        .and_then(|proxies| proxies.get("default"))
-        .cloned();
-    let wanted = (!desired.is_empty()).then(|| Value::Object(desired.clone()));
-    if existing == wanted {
-        return Ok(None);
-    }
-    let proxies = document
-        .entry("proxies")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(proxies) = proxies else {
-        return Err(t!("settings.error.client_proxies_not_object").into_owned());
-    };
-    match wanted {
-        Some(value) => {
-            proxies.insert("default".into(), value);
-        }
-        None => {
-            proxies.remove("default");
-            if proxies.is_empty() {
-                document.remove("proxies");
-            }
-        }
-    }
-    let formatted = serde_json::to_string_pretty(&Value::Object(document))
-        .map_err(|error| error.to_string())?;
-    Ok(Some(format!("{formatted}\n")))
 }
 
 #[derive(Debug, Error)]
@@ -1062,32 +1321,11 @@ mod tests {
     }
 
     #[test]
-    fn container_env_sets_upper_and_lowercase_variables() {
-        let env = proxy().resolve(None).container_env();
-        assert!(env.contains(&"HTTP_PROXY=http://127.0.0.1:8080".to_string()));
-        assert!(env.contains(&"http_proxy=http://127.0.0.1:8080".to_string()));
-        assert!(env.contains(&"no_proxy=localhost,127.0.0.1,::1".to_string()));
-        assert!(DockerProxySettings::default()
-            .resolve(None)
-            .container_env()
-            .is_empty());
-    }
-
-    #[test]
-    fn same_as_host_follows_the_engine_proxy() {
-        let container = DockerProxySettings {
-            mode: ProxyMode::SameAsHost,
-            http_proxy: "http://ignored:1".into(),
-            ..DockerProxySettings::default()
-        };
-        assert_eq!(container.resolve(Some(&proxy())), proxy().resolve(None));
-        assert!(container
-            .resolve(Some(&DockerProxySettings::default()))
-            .is_empty());
+    fn manual_fields_are_unused_in_other_modes() {
         // Manual fields are kept but unused while another mode is selected.
         let mut none = proxy();
         none.mode = ProxyMode::None;
-        assert!(none.resolve(None).is_empty());
+        assert!(none.resolve().is_empty());
         assert!(none.validate().is_ok());
     }
 
@@ -1106,15 +1344,11 @@ mod tests {
         let saved = serde_json::to_value(&system).expect("序列化");
         assert_eq!(saved["mode"], "system");
         assert!(saved.get("enabled").is_none());
-        let app: AppSettings = serde_json::from_str(r#"{"theme":"dark"}"#).expect("旧设置");
-        assert_eq!(app.container_proxy.mode, ProxyMode::None);
-    }
-
-    #[test]
-    fn engine_proxy_cannot_be_same_as_host() {
-        let mut settings = AppSettings::default();
-        settings.docker_proxy.mode = ProxyMode::SameAsHost;
-        assert!(settings.validate().is_err());
+        // The removed container proxy setting is ignored in old files.
+        let app: AppSettings =
+            serde_json::from_str(r#"{"theme":"dark","container_proxy":{"mode":"same-as-host"}}"#)
+                .expect("旧设置");
+        assert_eq!(app.theme, ThemePreference::Dark);
     }
 
     #[test]
@@ -1143,58 +1377,101 @@ mod tests {
         assert!(scheme.is_empty());
     }
 
-    #[test]
-    fn merges_client_proxies_without_touching_other_keys() {
-        let current = r#"{"auths":{"x":{}},"proxies":{"other":{"httpProxy":"http://a:1"}}}"#;
-        let desired = proxy().resolve(None).client_proxies();
-        let merged = merge_client_proxies(current, &desired)
-            .expect("合并")
-            .expect("应有变化");
-        let value: Value = serde_json::from_str(&merged).expect("JSON");
-        assert!(value["auths"]["x"].is_object());
-        assert_eq!(value["proxies"]["other"]["httpProxy"], "http://a:1");
-        assert_eq!(
-            value["proxies"]["default"]["httpProxy"],
-            "http://127.0.0.1:8080"
-        );
-        assert_eq!(
-            value["proxies"]["default"]["noProxy"],
-            "localhost,127.0.0.1,::1"
-        );
-        assert_eq!(merge_client_proxies(&merged, &desired).expect("合并"), None);
-
-        // Disabling removes only `proxies.default`.
-        let disabled = merge_client_proxies(&merged, &Map::new())
-            .expect("合并")
-            .expect("应有变化");
-        let value: Value = serde_json::from_str(&disabled).expect("JSON");
-        assert!(value["proxies"].get("default").is_none());
-        assert!(value["proxies"]["other"].is_object());
-        let only_default = r#"{"proxies":{"default":{"httpProxy":"http://a:1"}}}"#;
-        let cleared = merge_client_proxies(only_default, &Map::new())
-            .expect("合并")
-            .expect("应有变化");
-        assert_eq!(cleared.trim(), "{}");
-
-        assert_eq!(merge_client_proxies("", &Map::new()).expect("空文件"), None);
-        assert!(merge_client_proxies("{broken", &desired).is_err());
-        assert!(merge_client_proxies("[]", &desired).is_err());
+    fn socks_server() -> ProxyServer {
+        ProxyServer {
+            id: 1,
+            protocol: ProxyProtocol::Socks5,
+            host: " 127.0.0.1 ".into(),
+            port: 1080,
+            username: "user".into(),
+            password: "p@ss".into(),
+        }
     }
 
     #[test]
-    fn apply_client_proxy_creates_and_updates_config_file() {
-        let directory = tempfile::tempdir().expect("临时目录");
-        let path = directory.path().join(".docker").join("config.json");
-        assert!(!apply_client_proxy(&path, &ResolvedProxy::default()).expect("无需写入"));
-        assert!(!path.exists());
-        assert!(apply_client_proxy(&path, &proxy().resolve(None)).expect("写入"));
-        assert!(!apply_client_proxy(&path, &proxy().resolve(None)).expect("无变化"));
-        let value: Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("读取")).expect("JSON");
+    fn transparent_proxy_rules_are_validated() {
+        let mut settings = TransparentProxySettings {
+            enabled: true,
+            servers: vec![socks_server()],
+            rules: vec![ProxyRule {
+                name: "Web".into(),
+                containers: "web, api-*".into(),
+                targets: "*.example.com;10.0.0.0/8".into(),
+                ports: "443".into(),
+                action: RuleAction::Proxy(1),
+                ..ProxyRule::default()
+            }],
+            default_action: RuleAction::Direct,
+            last_server_id: 0,
+        };
+        let validation = settings.validate();
+        assert!(validation.is_ok(), "{validation:?}");
         assert_eq!(
-            value["proxies"]["default"]["httpsProxy"],
-            "https://proxy.example.com:8443"
+            settings.helper_config(),
+            "default DIRECT\nrule 0\tweb; api-*\t*.example.com; 10.0.0.0/8\t443\tPROXY 1\ncommit\n"
         );
+        settings.rules[0].ports = "99999".into();
+        let error = settings.validate().unwrap_err();
+        assert!(error.contains("Web") && error.contains("99999"), "{error}");
+        settings.rules[0].ports.clear();
+        settings.rules[0].action = RuleAction::Proxy(2);
+        assert!(settings.validate().is_err());
+        settings.rules[0].action = RuleAction::Proxy(1);
+        settings.rules[0].enabled = false;
+        assert_eq!(settings.helper_config(), "default DIRECT\ncommit\n");
+        assert!(settings.server_in_use(1));
+        assert_eq!(settings.next_server_id(), 2);
+        settings.last_server_id = 5;
+        assert_eq!(settings.next_server_id(), 6);
+
+        // Invalid entries are dropped on load instead of failing it.
+        settings.servers.push(ProxyServer::default());
+        settings.rules.push(ProxyRule {
+            ports: "0".into(),
+            ..ProxyRule::default()
+        });
+        settings.default_action = RuleAction::Proxy(9);
+        let sanitized = settings.sanitized();
+        assert_eq!(sanitized.servers.len(), 1);
+        assert_eq!(sanitized.rules.len(), 1);
+        assert_eq!(sanitized.default_action, RuleAction::Direct);
+        assert!(sanitized.validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_server_urls_carry_credentials() {
+        let server = socks_server().normalized();
+        assert_eq!(server.url(), "socks5://user:p%40ss@127.0.0.1:1080");
+        assert_eq!(server.address(), "127.0.0.1:1080");
+        let v6 = ProxyServer {
+            protocol: ProxyProtocol::Http,
+            host: "::1".into(),
+            port: 8080,
+            ..ProxyServer::default()
+        };
+        assert_eq!(v6.url(), "http://[::1]:8080");
+        assert!(v6.validate().is_ok());
+        assert!(ProxyServer::default().validate().is_err());
+    }
+
+    #[test]
+    fn old_transparent_proxy_settings_fall_back_to_defaults() {
+        let settings: TransparentProxySettings = serde_json::from_str(
+            r#"{"enabled":true,"default_action":"proxy","rules":"DOMAIN,a.com,PROXY"}"#,
+        )
+        .expect("旧格式");
+        assert!(settings.enabled);
+        assert!(settings.rules.is_empty());
+        assert_eq!(settings.default_action, RuleAction::Direct);
+        let round: TransparentProxySettings = serde_json::from_value(
+            serde_json::to_value(TransparentProxySettings {
+                default_action: RuleAction::Proxy(3),
+                ..TransparentProxySettings::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(round.default_action, RuleAction::Proxy(3));
     }
 
     #[test]
@@ -1207,7 +1484,6 @@ mod tests {
             theme: ThemePreference::Dark,
             language: LanguagePreference::default(),
             docker_proxy: proxy(),
-            container_proxy: DockerProxySettings::default(),
             wsl: WslSettings {
                 integrations: BTreeMap::from([
                     ("Ubuntu-24.04".into(), true),
@@ -1226,6 +1502,17 @@ mod tests {
                 host_networking: true,
                 port_binding: PortBinding::LocalhostOnly,
                 mode: NetworkingMode::DualStack,
+            },
+            transparent_proxy: TransparentProxySettings {
+                enabled: true,
+                servers: vec![socks_server()],
+                rules: vec![ProxyRule {
+                    targets: " *.example.com ;; 1.2.3.4 ".into(),
+                    action: RuleAction::Proxy(1),
+                    ..ProxyRule::default()
+                }],
+                default_action: RuleAction::Block,
+                last_server_id: 1,
             },
             skip_docker_context_prompt: true,
         };
@@ -1258,6 +1545,13 @@ mod tests {
         assert_eq!(loaded.network.mode, NetworkingMode::DualStack);
         assert!(loaded.network.host_networking);
         assert!(loaded.skip_docker_context_prompt);
+        assert!(loaded.transparent_proxy.enabled);
+        assert_eq!(
+            loaded.transparent_proxy.rules[0].targets,
+            "*.example.com; 1.2.3.4"
+        );
+        assert_eq!(loaded.transparent_proxy.servers[0].host, "127.0.0.1");
+        assert_eq!(loaded.transparent_proxy.default_action, RuleAction::Block);
 
         let export = store.export_proxy(&loaded.docker_proxy).expect("导出代理");
         assert_eq!(export, directory.path().join("docker-proxies.json"));

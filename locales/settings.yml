@@ -11,9 +11,6 @@ settings.theme.light:
 settings.theme.dark:
   en: "Dark"
   zh-CN: "深色"
-settings.proxy_mode.same_as_host:
-  en: "Same as host proxy"
-  zh-CN: "与主机代理相同"
 settings.proxy_mode.system:
   en: "System proxy"
   zh-CN: "系统代理"
@@ -56,24 +53,9 @@ settings.error.subnet_host_bits:
 settings.error.subnet_reserved:
   en: "Docker subnet \"%{value}\" must not use a loopback, multicast, or unspecified address"
   zh-CN: "Docker 子网“%{value}”不能使用回环、组播或未指定地址"
-settings.error.engine_proxy_same_as_host:
-  en: "The Engine proxy cannot use \"Same as host proxy\""
-  zh-CN: "Engine 代理不能选择“与主机代理相同”"
 settings.error.engine_proxy:
   en: "Engine proxy: %{error}"
   zh-CN: "Engine 代理：%{error}"
-settings.error.container_proxy:
-  en: "Container proxy: %{error}"
-  zh-CN: "容器代理：%{error}"
-settings.error.client_config_not_object:
-  en: "Docker client config.json is not a JSON object; not modified"
-  zh-CN: "Docker 客户端 config.json 不是 JSON 对象，未修改"
-settings.error.client_config_invalid:
-  en: "Docker client config.json is invalid; not modified: %{error}"
-  zh-CN: "Docker 客户端 config.json 格式无效，未修改：%{error}"
-settings.error.client_proxies_not_object:
-  en: "proxies in Docker client config.json is not a JSON object; not modified"
-  zh-CN: "Docker 客户端 config.json 中的 proxies 不是 JSON 对象，未修改"
 settings.error.directory_unavailable:
   en: "Unable to determine the application config directory"
   zh-CN: "无法确定应用配置目录"
@@ -113,12 +95,42 @@ settings.action.write_settings:
 settings.action.set_permissions:
   en: "set file permissions"
   zh-CN: "设置文件权限"
-settings.action.read_client_config:
-  en: "read Docker client config"
-  zh-CN: "读取 Docker 客户端配置"
-settings.action.create_client_config_dir:
-  en: "create Docker client config directory"
-  zh-CN: "创建 Docker 客户端配置目录"
-settings.action.write_client_config:
-  en: "write Docker client config"
-  zh-CN: "写入 Docker 客户端配置"
+settings.rule_action.direct:
+  en: "Direct"
+  zh-CN: "直连"
+settings.rule_action.block:
+  en: "Block"
+  zh-CN: "阻止"
+settings.rule_action.proxy:
+  en: "Proxy %{protocol} %{address}"
+  zh-CN: "代理 %{protocol} %{address}"
+settings.rule_action.missing_server:
+  en: "Proxy (server removed)"
+  zh-CN: "代理（服务器已删除）"
+settings.rule_untitled:
+  en: "Rule %{number}"
+  zh-CN: "规则 %{number}"
+settings.error.tproxy_rule:
+  en: "Container proxy rule %{rule}: %{detail}"
+  zh-CN: "容器代理规则“%{rule}”：%{detail}"
+settings.error.rule_syntax:
+  en: "malformed rule"
+  zh-CN: "规则格式错误"
+settings.error.rule_container:
+  en: "invalid container name %{value}"
+  zh-CN: "无效的容器名 %{value}"
+settings.error.rule_target:
+  en: "invalid target %{value} (domain pattern, IPv4 address, range or CIDR)"
+  zh-CN: "无效的目标 %{value}（应为域名、IPv4 地址、范围或 CIDR）"
+settings.error.rule_port:
+  en: "invalid port %{value} (1-65535 or a range such as 8000-9000)"
+  zh-CN: "无效的端口 %{value}（1-65535，或如 8000-9000 的范围）"
+settings.error.rule_missing_server:
+  en: "the proxy server it uses no longer exists"
+  zh-CN: "所用的代理服务器已不存在"
+settings.error.proxy_server_host:
+  en: "Invalid proxy server address %{host}"
+  zh-CN: "无效的代理服务器地址 %{host}"
+settings.error.proxy_server_port:
+  en: "Invalid proxy server port (1-65535)"
+  zh-CN: "无效的代理服务器端口（1-65535）"

@@ -16,6 +16,10 @@ pub mod model;
 pub mod runtime;
 pub mod runtime_host;
 pub mod settings;
+/// Rule syntax of the container transparent proxy, shared with the VM
+/// helper that applies the rules.
+#[path = "../helpers/vm-proxy/src/tproxy/rules.rs"]
+pub mod tproxy_rules;
 pub mod tray;
 pub mod update;
 pub mod volume;

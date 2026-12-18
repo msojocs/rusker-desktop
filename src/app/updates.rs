@@ -428,14 +428,16 @@ impl RuskerApp {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .child(div().text_sm().font_semibold().child(
-                                    t!(
-                                        "updates.dialog.version_change",
-                                        current = CURRENT_VERSION,
-                                        next = update.version
-                                    )
-                                    .into_owned(),
-                                ))
+                                .child(
+                                    div().text_sm().font_semibold().child(
+                                        t!(
+                                            "updates.dialog.version_change",
+                                            current = CURRENT_VERSION,
+                                            next = update.version
+                                        )
+                                        .into_owned(),
+                                    ),
+                                )
                                 .child(
                                     div()
                                         .px_2()
@@ -667,7 +669,10 @@ impl RuskerApp {
 
     /// Compact app-bar entry shown whenever an update is available, downloading
     /// in the background (with live percentage fill), or verified and ready.
-    pub(super) fn render_app_bar_update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn render_app_bar_update_button(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let state = &self.updates;
         let update = state.available.as_ref()?;
         let downloading = state.operation == Some(UpdateOperation::Download);

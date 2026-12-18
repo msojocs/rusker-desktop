@@ -56,11 +56,46 @@ const HOP_BY_HOP: [&str; 5] = [
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
+/// Which proxy setting serves a request. The in-VM container transparent
+/// proxy (`rusker-vm-proxy --tproxy`) names one of its proxy servers with
+/// `PROFILE_HEADER: server <id>`; everything else (dockerd) gets the Engine
+/// proxy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Engine,
+    /// A proxy server of the container transparent proxy (by ID).
+    Server(u32),
+}
+
+/// Request header naming the profile; removed before anything is forwarded.
+pub(crate) const PROFILE_HEADER: &str = "Proxy-Rusker-Profile";
+
+/// Removes [`PROFILE_HEADER`] from the request. Returns the profile and
+/// whether the header was present.
+fn take_profile(request: &mut Request) -> (Profile, bool) {
+    let mut profile = Profile::Engine;
+    let before = request.headers.len();
+    request.headers.retain(|(name, value)| {
+        if !name.eq_ignore_ascii_case(PROFILE_HEADER) {
+            return true;
+        }
+        let value = String::from_utf8_lossy(value.trim_ascii()).to_ascii_lowercase();
+        if let Some(id) = value
+            .strip_prefix("server ")
+            .and_then(|id| id.trim().parse().ok())
+        {
+            profile = Profile::Server(id);
+        }
+        false
+    });
+    (profile, request.headers.len() != before)
+}
+
 /// Serves one client connection until it closes.
 pub(crate) async fn serve<C, F>(client: C, resolve: F) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
-    F: Fn() -> ResolvedProxy,
+    F: Fn(Profile) -> ResolvedProxy,
 {
     let (read, mut write) = tokio::io::split(client);
     let mut reader = BufReader::with_capacity(BUFFER, read);
@@ -69,15 +104,22 @@ where
         let Some(head) = read_head(&mut reader).await? else {
             break;
         };
-        let request = match parse_request(&head) {
+        let mut request = match parse_request(&head) {
             Ok(request) => request,
             Err(message) => {
                 respond_error(&mut write, 400, "Bad Request", &message).await?;
                 break;
             }
         };
-        let proxy = resolve();
+        let (profile, stripped) = take_profile(&mut request);
+        let proxy = resolve(profile);
         if request.method.eq_ignore_ascii_case("CONNECT") {
+            // An upstream receives the CONNECT head; never with our header.
+            let head = if stripped {
+                request_head(&request, &request.target, None)
+            } else {
+                head
+            };
             return tunnel(&request, &head, reader, write, &proxy).await;
         }
         match forward(&request, &mut reader, &mut write, &proxy, &mut server).await? {
@@ -89,27 +131,197 @@ where
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpstreamKind {
+    Http,
+    /// HTTP proxy over TLS.
+    Https,
+    Socks5,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Upstream {
     host: String,
     port: u16,
-    tls: bool,
+    kind: UpstreamKind,
+    /// User and password from the URL (proxy servers of the container
+    /// transparent proxy); the Engine proxy settings never carry them.
+    auth: Option<(String, String)>,
 }
 
 impl Upstream {
     fn parse(address: &str) -> Option<Self> {
         let url = Url::parse(address.trim()).ok()?;
-        let tls = match url.scheme() {
-            "http" => false,
-            "https" => true,
+        let kind = match url.scheme() {
+            "http" => UpstreamKind::Http,
+            "https" => UpstreamKind::Https,
+            "socks5" | "socks5h" => UpstreamKind::Socks5,
             _ => return None,
         };
+        let port = match kind {
+            UpstreamKind::Socks5 => url.port().unwrap_or(1080),
+            _ => url.port_or_known_default()?,
+        };
+        let auth = (!url.username().is_empty()).then(|| {
+            (
+                percent_decode(url.username()),
+                percent_decode(url.password().unwrap_or_default()),
+            )
+        });
         Some(Self {
             host: host_string(&url)?,
-            port: url.port_or_known_default()?,
-            tls,
+            port,
+            kind,
+            auth,
         })
     }
+
+    /// Talks HTTP to the proxy (absolute-form requests and `CONNECT`);
+    /// a SOCKS5 upstream instead yields a connection to the target.
+    fn speaks_http(&self) -> bool {
+        self.kind != UpstreamKind::Socks5
+    }
+
+    fn proxy_authorization(&self) -> Option<String> {
+        let (user, password) = self.auth.as_ref()?;
+        Some(format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64(format!("{user}:{password}").as_bytes())
+        ))
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = bytes
+            .get(at + 1..at + 3)
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[at], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                at += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(ALPHABET[((value >> (18 - 6 * index)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// SOCKS5 (RFC 1928/1929) `CONNECT host:port`; the name is resolved by
+/// the proxy.
+async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    auth: Option<&(String, String)>,
+    host: &str,
+    port: u16,
+) -> io::Result<()> {
+    let fail = |message: String| io::Error::new(io::ErrorKind::ConnectionRefused, message);
+    // No authentication, plus user/password when configured.
+    let greeting: &[u8] = if auth.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
+    };
+    stream.write_all(greeting).await?;
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).await?;
+    if reply[0] != 5 || !greeting[2..].contains(&reply[1]) {
+        return Err(fail(
+            t!("runtime_host.error.socks_auth_method").into_owned(),
+        ));
+    }
+    if let (2, Some((user, password))) = (reply[1], auth) {
+        let (user, password) = (user.as_bytes(), password.as_bytes());
+        if user.len() > 255 || password.len() > 255 {
+            return Err(fail(
+                t!("runtime_host.error.socks_auth_failed").into_owned(),
+            ));
+        }
+        let mut request = vec![1, user.len() as u8];
+        request.extend_from_slice(user);
+        request.push(password.len() as u8);
+        request.extend_from_slice(password);
+        stream.write_all(&request).await?;
+        stream.read_exact(&mut reply).await?;
+        if reply[0] != 1 || reply[1] != 0 {
+            return Err(fail(
+                t!("runtime_host.error.socks_auth_failed").into_owned(),
+            ));
+        }
+    }
+    let mut request = vec![5, 1, 0];
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        Ok(IpAddr::V6(ip)) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let name = host.as_bytes();
+            if name.len() > 255 {
+                return Err(fail(
+                    t!("runtime_host.error.invalid_connect_target").into_owned(),
+                ));
+            }
+            request.push(3);
+            request.push(name.len() as u8);
+            request.extend_from_slice(name);
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    if head[1] != 0 {
+        return Err(fail(
+            t!("runtime_host.error.socks_connect_failed", code = head[1]).into_owned(),
+        ));
+    }
+    let skip = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            usize::from(length[0])
+        }
+        _ => {
+            return Err(fail(
+                t!("runtime_host.error.socks_connect_failed", code = head[3]).into_owned(),
+            ))
+        }
+    };
+    let mut rest = vec![0u8; skip + 2];
+    stream.read_exact(&mut rest).await?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,9 +445,24 @@ async fn open(route: &Route, host: &str, port: u16) -> io::Result<Box<dyn Io>> {
     match route {
         Route::Direct => Ok(Box::new(dial(host, port).await?)),
         Route::Via(upstream) => {
-            let stream = dial(&upstream.host, upstream.port).await?;
-            if !upstream.tls {
-                return Ok(Box::new(stream));
+            let mut stream = dial(&upstream.host, upstream.port).await?;
+            match upstream.kind {
+                UpstreamKind::Http => return Ok(Box::new(stream)),
+                UpstreamKind::Socks5 => {
+                    timeout(
+                        CONNECT_TIMEOUT,
+                        socks5_connect(&mut stream, upstream.auth.as_ref(), host, port),
+                    )
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            t!("runtime_host.error.connect_timeout").into_owned(),
+                        )
+                    })??;
+                    return Ok(Box::new(stream));
+                }
+                UpstreamKind::Https => {}
             }
             let name = rustls::pki_types::ServerName::try_from(upstream.host.clone())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -298,10 +525,16 @@ where
             return respond_error(&mut write, 502, "Bad Gateway", &message).await;
         }
     };
-    match route {
-        Route::Direct => write.write_all(ESTABLISHED).await?,
+    match &route {
         // The upstream answers the CONNECT itself; its reply flows back.
-        Route::Via(_) => stream.write_all(head).await?,
+        Route::Via(upstream) if upstream.speaks_http() => match upstream.proxy_authorization() {
+            Some(header) => {
+                let head = authorized_head(request, &request.target, &header);
+                stream.write_all(&head).await?
+            }
+            None => stream.write_all(head).await?,
+        },
+        _ => write.write_all(ESTABLISHED).await?,
     }
     let (mut from_server, mut to_server) = tokio::io::split(stream);
     let upload = async {
@@ -366,6 +599,8 @@ enum Next {
 enum ServerKey {
     Direct(String, u16),
     Via(Upstream),
+    /// Through a SOCKS5 proxy, to one target.
+    Socks(Upstream, String, u16),
 }
 
 struct Server {
@@ -415,9 +650,16 @@ where
             ServerKey::Direct(target.host.clone(), target.port),
             request_head(request, &target.origin_form, Some(&target.authority)),
         ),
+        Route::Via(upstream) if upstream.speaks_http() => {
+            let head = match upstream.proxy_authorization() {
+                Some(header) => authorized_head(request, &request.target, &header),
+                None => request_head(request, &request.target, None),
+            };
+            (ServerKey::Via(upstream.clone()), head)
+        }
         Route::Via(upstream) => (
-            ServerKey::Via(upstream.clone()),
-            request_head(request, &request.target, None),
+            ServerKey::Socks(upstream.clone(), target.host.clone(), target.port),
+            request_head(request, &target.origin_form, Some(&target.authority)),
         ),
     };
     let client_keep = keeps_alive(request.version, &request.headers);
@@ -648,6 +890,19 @@ fn request_head(request: &Request, target: &str, host: Option<&str>) -> Vec<u8> 
     if let Some(host) = host.filter(|_| !has_host) {
         head.extend_from_slice(format!("Host: {host}\r\n").as_bytes());
     }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// The request head for an upstream proxy with our credentials: the
+/// client's own `Proxy-Authorization` is replaced.
+fn authorized_head(request: &Request, target: &str, header: &str) -> Vec<u8> {
+    let mut head =
+        format!("{} {target} HTTP/1.{}\r\n", request.method, request.version).into_bytes();
+    write_headers(&mut head, &request.headers, |name| {
+        !name.eq_ignore_ascii_case("proxy-authorization")
+    });
+    head.extend_from_slice(header.as_bytes());
     head.extend_from_slice(b"\r\n");
     head
 }
@@ -886,7 +1141,8 @@ mod tests {
             Route::Via(Upstream {
                 host: "127.0.0.1".into(),
                 port: 7890,
-                tls: false
+                kind: UpstreamKind::Http,
+                auth: None,
             })
         );
         assert_eq!(
@@ -894,7 +1150,8 @@ mod tests {
             Route::Via(Upstream {
                 host: "proxy.corp".into(),
                 port: 8443,
-                tls: true
+                kind: UpstreamKind::Https,
+                auth: None,
             })
         );
         assert_eq!(
@@ -902,6 +1159,58 @@ mod tests {
             Route::Direct
         );
         assert_eq!(route("", "", "a.io", 443), Route::Direct);
+        assert_eq!(
+            route("socks5://u%40x:p%3Aw@[::1]", "", "a.io", 443),
+            Route::Via(Upstream {
+                host: "::1".into(),
+                port: 1080,
+                kind: UpstreamKind::Socks5,
+                auth: Some(("u@x".into(), "p:w".into())),
+            })
+        );
+    }
+
+    #[test]
+    fn encodes_basic_credentials() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(percent_decode("a%2Fb%zz%"), "a/b%zz%");
+    }
+
+    #[tokio::test]
+    async fn socks5_handshake_with_credentials() {
+        let (mut ours, mut proxy) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 4];
+            proxy.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 2, 0, 2]);
+            proxy.write_all(&[5, 2]).await.unwrap();
+            let mut auth = [0u8; 9];
+            proxy.read_exact(&mut auth).await.unwrap();
+            assert_eq!(&auth, b"\x01\x03bob\x03pwd");
+            proxy.write_all(&[1, 0]).await.unwrap();
+            let mut request = [0u8; 18];
+            proxy.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[..5], &[5, 1, 0, 3, 11]);
+            assert_eq!(&request[5..16], b"example.com");
+            assert_eq!(&request[16..], &443u16.to_be_bytes());
+            proxy
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            proxy.write_all(b"payload").await.unwrap();
+        });
+        let auth = ("bob".to_string(), "pwd".to_string());
+        socks5_connect(&mut ours, Some(&auth), "example.com", 443)
+            .await
+            .unwrap();
+        let mut payload = [0u8; 7];
+        ours.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"payload");
+        server.await.unwrap();
     }
 
     #[test]
@@ -989,9 +1298,58 @@ mod tests {
     fn spawn_client(proxy: ResolvedProxy) -> BufReader<DuplexStream> {
         let (ours, theirs) = tokio::io::duplex(BUFFER);
         tokio::spawn(async move {
-            let _ = serve(theirs, move || proxy.clone()).await;
+            let _ = serve(theirs, move |_| proxy.clone()).await;
         });
         BufReader::new(ours)
+    }
+
+    #[tokio::test]
+    async fn containers_profile_picks_its_proxy_and_strips_the_header() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap().port();
+        let recorded = seen.clone();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 1024];
+            let read = stream.read(&mut buffer).await.unwrap();
+            recorded.lock().unwrap().extend_from_slice(&buffer[..read]);
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        });
+        let (ours, theirs) = tokio::io::duplex(BUFFER);
+        tokio::spawn(async move {
+            // Only the containers profile has an upstream.
+            let _ = serve(theirs, move |profile| match profile {
+                Profile::Server(7) => ResolvedProxy {
+                    http_proxy: String::new(),
+                    https_proxy: format!("http://u:p@127.0.0.1:{upstream}"),
+                    no_proxy: String::new(),
+                },
+                _ => ResolvedProxy::default(),
+            })
+            .await;
+        });
+        let mut client = BufReader::new(ours);
+        client
+            .get_mut()
+            .write_all(
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nproxy-rusker-profile: server 7\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let head = read_head(&mut client).await.unwrap().unwrap();
+        assert_eq!(head, b"HTTP/1.1 200 OK\r\n\r\n");
+        let seen = String::from_utf8(seen.lock().unwrap().clone()).unwrap();
+        assert!(
+            seen.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"),
+            "{seen}"
+        );
+        assert!(seen.contains("Host: example.com:443\r\n"), "{seen}");
+        assert!(
+            seen.ends_with("Proxy-Authorization: Basic dTpw\r\n\r\n"),
+            "{seen}"
+        );
+        assert!(!seen.to_ascii_lowercase().contains("rusker"), "{seen}");
     }
 
     async fn read_response(client: &mut BufReader<DuplexStream>) -> (u16, Headers, Vec<u8>) {

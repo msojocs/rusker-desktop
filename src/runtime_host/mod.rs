@@ -10,6 +10,8 @@ mod path_translation;
 pub(crate) use path_translation::to_wsl_path;
 #[cfg(windows)]
 mod proxy;
+mod transparent_proxy;
+pub use transparent_proxy::{ProxyConnection, ProxyConnections};
 mod wsl;
 
 use std::{
@@ -31,7 +33,9 @@ pub use wsl::{
     WSL_DOCKER_HOST,
 };
 
-use crate::settings::{DockerProxySettings, NetworkSettings, ResourceSaverSettings};
+use crate::settings::{
+    DockerProxySettings, NetworkSettings, ResourceSaverSettings, TransparentProxySettings,
+};
 
 #[derive(Debug, Error)]
 pub enum RuntimeHostError {
@@ -88,6 +92,7 @@ impl RuntimeHostService {
             runtime.spawn(resource_saver_monitor(host.clone(), operation_lock.clone()));
             runtime.spawn(lan_forward::serve(host.clone()));
             runtime.spawn(engine_proxy::serve(host.clone()));
+            runtime.spawn(transparent_proxy::serve(host.clone()));
             runtime.spawn(engine_watchdog(host.clone(), operation_lock.clone()));
         }
         Ok(Self {
@@ -184,6 +189,27 @@ impl RuntimeHostService {
     /// start, without touching a running engine. Call before `startup`.
     pub fn set_engine_proxy(&self, settings: &DockerProxySettings) {
         self.host.set_engine_proxy(settings);
+    }
+
+    /// Enables, updates or disables the container transparent proxy (eBPF,
+    /// managed engine only). Immediate; no Engine or container restart.
+    pub fn set_transparent_proxy(&self, settings: &TransparentProxySettings) {
+        self.host.set_transparent_proxy(settings);
+    }
+
+    /// Whether the transparent proxy is running, and its last error.
+    pub fn transparent_proxy_status(&self) -> (bool, Option<String>) {
+        self.host.transparent_proxy_status()
+    }
+
+    /// Live and recently closed connections of the transparent proxy.
+    pub fn transparent_proxy_connections(&self) -> ProxyConnections {
+        self.host.transparent_proxy_connections()
+    }
+
+    /// Forgets closed connections and resets the totals.
+    pub fn clear_transparent_proxy_connections(&self) {
+        self.host.clear_transparent_proxy_connections();
     }
 
     /// Like [`Self::set_engine_proxy`], for the network settings.

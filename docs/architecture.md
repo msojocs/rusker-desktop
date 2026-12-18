@@ -39,6 +39,7 @@
 - `runtime_host/docker_api_transport.rs`：单一长期 helper 会话、流量控制、连接隔离和半关闭；会话失败时关闭原有流，下一连接重建通道，不重放请求。
 - `runtime_host/engine_proxy.rs`：Engine 代理转发（对应 Docker Desktop 的 `http.docker.internal:3128`）：dockerd 固定使用 VM 内 `127.0.0.1:23128`，连接经一个长期 `wsl.exe` 会话的 stdio 多路复用到 Windows。
 - `helpers/vm-proxy`（独立 Cargo workspace）：HTTP 代理与 Docker API 转发的 VM 一侧，纯 std 的静态 Linux musl 程序；`build.rs` 为 VM 架构构建并嵌入 Windows exe，运行时按内容哈希安装到 `rusker` 发行版。
+- `runtime_host/transparent_proxy.rs`：容器透明代理（eBPF）的 Windows 侧：启停 `rusker-vm-proxy --tproxy` 长期会话、经 stdin 下发规则、汇报状态，并把 helper 回报的连接事件汇总为实时连接列表；VM 侧位于 `helpers/vm-proxy/src/tproxy/`（运行时组装的 cgroup eBPF 程序、fake-ip DNS、中继与 SNI 嗅探、经 Docker socket 查容器名），规则语法文件经 `#[path]` 与桌面端共用（`tproxy_rules`）。走代理的连接经 Engine relay 以 `Proxy-Rusker-Profile: server <id>` 请求，Windows 侧连接对应的代理服务器（HTTP/HTTPS/SOCKS5）。界面见 `app/container_proxy.rs`（左侧“容器代理”页面）。详见 [容器代理设计](container-proxy-design.md#7-实现ebpf-透明代理目标二路径-b)。
 - `runtime_host/http_proxy.rs`：Windows 侧 HTTP 正向代理（对应 `com.docker.backend` 内置代理）：逐请求解析代理设置、在 Windows 侧应用 `NO_PROXY`，`CONNECT` 与纯 HTTP 请求走上游代理（`http://`/`https://`）或直连。
 - `format.rs`：不含 I/O 的格式化、过滤和展示逻辑。
 - `i18n.rs` 与 `locales/*.yml`：界面语言（英文、简体中文）。用户可见文本通过 `rust_i18n::t!` 按键翻译，每个 yml 按模块划分键前缀，每个键同时提供 `en` 与 `zh-CN`；locale 为全局设置，与 gpui-component 内置文本共用。测试使用默认的 `en`，不在测试中切换 locale。

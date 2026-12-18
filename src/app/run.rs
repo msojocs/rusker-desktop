@@ -17,7 +17,7 @@ use gpui_kit::{
     PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
     WeakEntity, Window,
 };
-use rusker_desktop::container::{merge_env, ContainerDraft};
+use rusker_desktop::container::ContainerDraft;
 
 use super::{form_field, Page, RuskerApp};
 use crate::ui::button;
@@ -544,7 +544,7 @@ impl RuskerApp {
             mounts: values(&self.run.mounts, cx),
             env: values(&self.run.env, cx),
         };
-        let mut request = match draft.parse() {
+        let request = match draft.parse() {
             Ok(request) => request,
             Err(error) => {
                 self.create_error = Some(error);
@@ -553,10 +553,6 @@ impl RuskerApp {
                 return;
             }
         };
-        merge_env(
-            &mut request.env,
-            self.settings.container_proxy_resolved().container_env(),
-        );
         let Some(engine) = self.engine.clone() else {
             self.create_error = Some(t!("run.error.engine_unavailable").into_owned());
             cx.notify();

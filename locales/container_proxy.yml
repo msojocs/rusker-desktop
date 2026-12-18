@@ -1,0 +1,247 @@
+_version: 2
+container_proxy.enable:
+  en: "Transparent proxy"
+  zh-CN: "透明代理"
+container_proxy.description:
+  en: "Routes container connections inside the WSL2 VM by your rules, Proxifier style, also for programs that ignore proxy environment variables. Proxied connections leave through Windows via the chosen proxy server. Changes apply at once, to running containers too. Only connections handled by the proxy are listed; direct ones stay in the kernel."
+  zh-CN: "参照 Proxifier，在 WSL2 虚拟机内按规则接管容器连接，不读取代理环境变量的程序同样生效。走代理的连接经 Windows 通过所选代理服务器发出。修改立即生效，运行中的容器也生效。列表只显示经过代理处理的连接，直连流量留在内核中，不会列出。"
+container_proxy.unmanaged:
+  en: "Only available for the WSL2 Engine managed by Rusker."
+  zh-CN: "仅适用于 Rusker 管理的 WSL2 Engine。"
+container_proxy.status.off:
+  en: "Off"
+  zh-CN: "未启用"
+container_proxy.status.running:
+  en: "Running"
+  zh-CN: "运行中"
+container_proxy.status.starting:
+  en: "Starting"
+  zh-CN: "正在启动"
+container_proxy.status.waiting:
+  en: "Starts with the Engine"
+  zh-CN: "随 Engine 启动"
+container_proxy.status.failed:
+  en: "Transparent proxy error"
+  zh-CN: "透明代理出错"
+container_proxy.action.add_server:
+  en: "Add proxy server"
+  zh-CN: "添加代理服务器"
+container_proxy.action.add_rule:
+  en: "Add proxy rule"
+  zh-CN: "添加代理规则"
+container_proxy.action.save:
+  en: "Save"
+  zh-CN: "保存"
+container_proxy.action.edit:
+  en: "Edit"
+  zh-CN: "编辑"
+container_proxy.action.move_up:
+  en: "Move up"
+  zh-CN: "上移"
+container_proxy.action.move_down:
+  en: "Move down"
+  zh-CN: "下移"
+container_proxy.action.clear:
+  en: "Clear closed"
+  zh-CN: "清除已关闭"
+container_proxy.action.removed_server:
+  en: "Proxy #%{id} (removed)"
+  zh-CN: "代理 #%{id}（已删除）"
+container_proxy.tab.connections:
+  en: "Connections (%{count})"
+  zh-CN: "连接（%{count}）"
+container_proxy.tab.rules:
+  en: "Rules (%{count})"
+  zh-CN: "规则（%{count}）"
+container_proxy.tab.servers:
+  en: "Proxy servers (%{count})"
+  zh-CN: "代理服务器（%{count}）"
+container_proxy.stat.active:
+  en: "Active connections"
+  zh-CN: "活动连接"
+container_proxy.stat.total:
+  en: "%{count} since start"
+  zh-CN: "启动以来共 %{count} 个"
+container_proxy.stat.sent:
+  en: "Sent"
+  zh-CN: "已发送"
+container_proxy.stat.received:
+  en: "Received"
+  zh-CN: "已接收"
+container_proxy.show_closed:
+  en: "Show closed connections"
+  zh-CN: "显示已关闭的连接"
+container_proxy.column.container:
+  en: "Container"
+  zh-CN: "容器"
+container_proxy.column.target:
+  en: "Target"
+  zh-CN: "目标"
+container_proxy.column.rule:
+  en: "Rule"
+  zh-CN: "规则"
+container_proxy.column.action:
+  en: "Action"
+  zh-CN: "动作"
+container_proxy.column.sent:
+  en: "Sent"
+  zh-CN: "发送"
+container_proxy.column.received:
+  en: "Received"
+  zh-CN: "接收"
+container_proxy.column.rate:
+  en: "Speed"
+  zh-CN: "速度"
+container_proxy.column.state:
+  en: "Status"
+  zh-CN: "状态"
+container_proxy.column.name:
+  en: "Name"
+  zh-CN: "名称"
+container_proxy.column.containers:
+  en: "Containers"
+  zh-CN: "容器"
+container_proxy.column.targets:
+  en: "Targets"
+  zh-CN: "目标主机"
+container_proxy.column.ports:
+  en: "Ports"
+  zh-CN: "端口"
+container_proxy.column.protocol:
+  en: "Protocol"
+  zh-CN: "协议"
+container_proxy.column.address:
+  en: "Address"
+  zh-CN: "地址"
+container_proxy.column.auth:
+  en: "Authentication"
+  zh-CN: "认证"
+container_proxy.column.used_by:
+  en: "Used by"
+  zh-CN: "使用情况"
+container_proxy.state.connecting:
+  en: "Connecting"
+  zh-CN: "连接中"
+container_proxy.state.closed:
+  en: "Closed"
+  zh-CN: "已关闭"
+container_proxy.empty.connections:
+  en: "No proxied connections"
+  zh-CN: "暂无经代理处理的连接"
+container_proxy.empty.connections_hint:
+  en: "Connections that rules send to a proxy server or block appear here as containers open them."
+  zh-CN: "容器发起的、被规则发往代理服务器或阻止的连接会实时显示在这里。"
+container_proxy.empty.servers:
+  en: "No proxy servers"
+  zh-CN: "还没有代理服务器"
+container_proxy.empty.servers_hint:
+  en: "Add an HTTP, HTTPS or SOCKS5 proxy, then use it in rules."
+  zh-CN: "添加 HTTP、HTTPS 或 SOCKS5 代理服务器后，即可在规则中使用。"
+container_proxy.any:
+  en: "Any"
+  zh-CN: "任意"
+container_proxy.default_rule:
+  en: "Default"
+  zh-CN: "默认"
+container_proxy.no_auth:
+  en: "None"
+  zh-CN: "无"
+container_proxy.used_by:
+  en: "%{count} rule(s)"
+  zh-CN: "%{count} 条规则"
+container_proxy.rules_hint:
+  en: "Rules are checked from top to bottom and the first enabled match decides; the Default rule takes the rest. Private, LAN and container networks stay direct unless a rule lists their addresses."
+  zh-CN: "规则自上而下匹配，第一条命中的已启用规则生效；其余连接按“默认”规则处理。私有网段、局域网与容器网络始终直连，除非规则中明确写出这些地址。"
+container_proxy.servers_hint:
+  en: "Servers are reached from Windows, so 127.0.0.1 is the Windows host (e.g. Clash on 127.0.0.1:7890). Proxies receive domain names, not fake addresses."
+  zh-CN: "代理服务器由 Windows 连接，因此 127.0.0.1 指 Windows 主机（如 Clash 的 127.0.0.1:7890）。代理收到的是域名而不是假地址。"
+container_proxy.server.add_title:
+  en: "Add proxy server"
+  zh-CN: "添加代理服务器"
+container_proxy.server.edit_title:
+  en: "Edit proxy server"
+  zh-CN: "编辑代理服务器"
+container_proxy.server.protocol:
+  en: "Protocol"
+  zh-CN: "协议"
+container_proxy.server.protocol_hint:
+  en: "HTTP proxies tunnel with CONNECT (Proxifier's \"HTTPS\"); HTTPS also encrypts the connection to the proxy."
+  zh-CN: "HTTP 代理通过 CONNECT 建立隧道（即 Proxifier 中的“HTTPS”）；HTTPS 另对到代理的连接加密。"
+container_proxy.server.host:
+  en: "Address"
+  zh-CN: "地址"
+container_proxy.server.host_hint:
+  en: "Host name or IP address, as seen from Windows."
+  zh-CN: "主机名或 IP 地址，以 Windows 视角填写。"
+container_proxy.server.port:
+  en: "Port"
+  zh-CN: "端口"
+container_proxy.server.username:
+  en: "Username"
+  zh-CN: "用户名"
+container_proxy.server.password:
+  en: "Password"
+  zh-CN: "密码"
+container_proxy.server.in_use:
+  en: "Used by rules; change those rules first"
+  zh-CN: "有规则正在使用，请先修改这些规则"
+container_proxy.server.remove_title:
+  en: "Delete proxy server %{address}?"
+  zh-CN: "删除代理服务器 %{address}？"
+container_proxy.server.remove_description:
+  en: "Connections already using it stay open."
+  zh-CN: "已经通过它建立的连接不受影响。"
+container_proxy.rule.add_title:
+  en: "Add proxy rule"
+  zh-CN: "添加代理规则"
+container_proxy.rule.edit_title:
+  en: "Edit proxy rule"
+  zh-CN: "编辑代理规则"
+container_proxy.rule.remove_title:
+  en: "Delete rule %{name}?"
+  zh-CN: "删除规则 %{name}？"
+container_proxy.rule.name:
+  en: "Name"
+  zh-CN: "名称"
+container_proxy.rule.containers:
+  en: "Containers"
+  zh-CN: "容器"
+container_proxy.rule.containers_hint:
+  en: "Container names separated by ;, * and ? as wildcards (e.g. web; api-*). Empty: any container."
+  zh-CN: "容器名，用 ; 分隔，支持 * 与 ? 通配（如 web; api-*）。留空表示任意容器。"
+container_proxy.rule.targets:
+  en: "Target hosts"
+  zh-CN: "目标主机"
+container_proxy.rule.targets_hint:
+  en: "Separated by ;: domain names with wildcards (example.com; *.example.com; *google*), IPv4 addresses, ranges or CIDRs (10.1.2.3; 10.0.0.1-10.0.0.99; 192.168.*.*; 10.0.0.0/8). Empty: any target."
+  zh-CN: "用 ; 分隔：域名，支持通配（example.com; *.example.com; *google*），或 IPv4 地址、范围、CIDR（10.1.2.3; 10.0.0.1-10.0.0.99; 192.168.*.*; 10.0.0.0/8）。留空表示任意目标。"
+container_proxy.rule.ports:
+  en: "Target ports"
+  zh-CN: "目标端口"
+container_proxy.rule.ports_hint:
+  en: "Separated by ;, ranges allowed (80; 443; 8000-9000). Empty: any port."
+  zh-CN: "用 ; 分隔，可写范围（80; 443; 8000-9000）。留空表示任意端口。"
+container_proxy.rule.action:
+  en: "Action"
+  zh-CN: "动作"
+container_proxy.rule.no_servers:
+  en: "Add a proxy server first to send connections through a proxy."
+  zh-CN: "如需走代理，请先添加代理服务器。"
+container_proxy.placeholder.optional:
+  en: "Optional"
+  zh-CN: "可选"
+container_proxy.placeholder.any:
+  en: "Any"
+  zh-CN: "任意"
+container_proxy.placeholder.rule_name:
+  en: "e.g. GitHub through proxy"
+  zh-CN: "例如：GitHub 走代理"
+container_proxy.error.port:
+  en: "Invalid port %{port} (1-65535)"
+  zh-CN: "无效端口 %{port}（1-65535）"
+container_proxy.error.save_failed:
+  en: "Saving the container proxy settings failed: %{error}"
+  zh-CN: "保存容器代理设置失败：%{error}"
+container_proxy.error.applying:
+  en: "Settings are being applied; try again in a moment"
+  zh-CN: "设置正在应用，请稍后再试"
