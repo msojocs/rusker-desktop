@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use rusker_desktop::{engine::ImagePullProgress, format::format_bytes};
 
-use super::super::{await_engine, RuskerApp};
+use super::super::{await_engine, notifications::with_copy, RuskerApp};
 
 struct ImagePullNotification;
 
@@ -141,11 +141,13 @@ impl RuskerApp {
                         this.connected = true;
                         this.apply_snapshot(snapshot, cx);
                         this.after_volume_snapshot(cx);
-                        Notification::success(reference).title(t!("images.pull.done").into_owned())
+                        with_copy(Notification::success(reference.clone()), reference)
+                            .title(t!("images.pull.done").into_owned())
+                            .autohide(true)
                     }
                     Err(error) => {
                         let message = error.to_string();
-                        Notification::error(message)
+                        with_copy(Notification::error(message.clone()), message)
                             .title(t!("images.pull.failed").into_owned())
                             .autohide(false)
                     }
