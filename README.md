@@ -28,15 +28,13 @@ Rusker Desktop 是一个使用 **Rust + [GPUI Kit](https://gpui-kit.com/)** 构�
 | :---: | :---: |
 | ![容器详情](docs/screenshots/container-detail.png) | ![镜像管理](docs/screenshots/images.png) |
 
-| 卷管理 | 设置与深色主题 |
+| 卷管理 | 容器代理（按规则经代理服务器转发容器连接） |
 | :---: | :---: |
-| ![卷管理](docs/screenshots/volumes.png) | ![设置](docs/screenshots/settings.png) |
+| ![卷管理](docs/screenshots/volumes.png) | ![容器代理](docs/screenshots/container-proxy.png) |
 
-<details>
-  <summary>深色主题预览</summary>
-  <br />
-  <img src="docs/screenshots/containers-dark.png" alt="Rusker Desktop 深色主题" width="100%" />
-</details>
+| 设置 | 深色主题 |
+| :---: | :---: |
+| ![设置](docs/screenshots/settings.png) | ![深色主题](docs/screenshots/containers-dark.png) |
 
 ## 开源与商业使用
 
