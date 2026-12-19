@@ -380,16 +380,27 @@ impl RuskerApp {
                 return;
             }
         };
-        if let Err(error) = std::process::Command::new(&path).spawn() {
-            // The installer was moved out of its directory and is no longer
-            // tracked; a fresh download is the safe way to retry.
-            self.updates.downloaded = None;
-            self.update_failed(error.to_string(), cx);
-            return;
-        }
+        // Creating the process blocks while Defender scans the fresh
+        // installer (over 10 s for an NSIS package), so it must not run on
+        // the UI thread; the button shows "Starting installer…" meanwhile.
         self.updates.installing = true;
         cx.notify();
-        self.request_quit(cx);
+        let launch = cx
+            .background_executor()
+            .spawn(async move { std::process::Command::new(&path).spawn() });
+        self.updates.task = Some(cx.spawn(async move |this, cx| {
+            let result = launch.await;
+            _ = this.update(cx, |this, cx| match result {
+                Ok(_) => this.request_quit(cx),
+                Err(error) => {
+                    // The installer was moved out of its directory and is no
+                    // longer tracked; a fresh download is the safe way to retry.
+                    this.updates.installing = false;
+                    this.updates.downloaded = None;
+                    this.update_failed(error.to_string(), cx);
+                }
+            });
+        }));
     }
 
     fn open_update_dialog_deferred(&mut self, cx: &mut Context<Self>) {
