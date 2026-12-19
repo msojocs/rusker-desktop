@@ -554,9 +554,6 @@ app.runtime.install:
 app.refresh_status:
   en: "Refresh status"
   zh-CN: "刷新状态"
-app.runtime.engine_hint:
-  en: "The Engine does not listen on TCP. On Windows, run: docker context create rusker --docker host=npipe:////./pipe/rusker_engine. Quitting Rusker stops the Engine. Installing or repairing may take a few minutes; Engine logs are in the dedicated distribution at /var/log/rusker-dockerd.log."
-  zh-CN: "Engine 不监听 TCP 端口。Windows 工具可执行：docker context create rusker --docker host=npipe:////./pipe/rusker_engine。退出 Rusker 时会停止 Engine。安装或修复可能需要数分钟，Engine 日志位于专用发行版的 /var/log/rusker-dockerd.log。"
 app.daemon.intro_prefix:
   en: "Configure the Engine by editing the Docker daemon"
   zh-CN: "通过编辑 JSON 格式的 Docker daemon"

@@ -1009,7 +1009,6 @@ impl RuskerApp {
             .when_some(self.runtime_notice.clone(), |this, notice| {
                 this.child(div().text_sm().text_color(cx.theme().success).child(notice))
             })
-            .child(muted(t!("app.runtime.engine_hint"), cx))
     }
 
     /// Docker Desktop's "Docker engine" page: edit `daemon.json` directly.
