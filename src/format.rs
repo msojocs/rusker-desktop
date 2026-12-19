@@ -108,6 +108,61 @@ pub fn format_port_bindings(ports: &[PortMapping]) -> String {
     }
 }
 
+/// One port of a container as listed in the container table, with the
+/// address to open for a published TCP port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortLink {
+    /// `8080:80`, `5353:53/udp`, or `80` when not published.
+    pub label: String,
+    pub url: Option<String>,
+}
+
+/// Published ports first (by host port), then unpublished ones; IPv4 and
+/// IPv6 bindings of the same mapping appear once. Only TCP ports get a URL:
+/// wildcard and loopback bindings open on `localhost`, a specific address
+/// opens on that address.
+pub fn port_links(ports: &[PortMapping]) -> Vec<PortLink> {
+    let mut sorted: Vec<&PortMapping> = ports.iter().collect();
+    sorted.sort_by_key(|port| {
+        (
+            port.public_port.is_none(),
+            port.public_port,
+            port.private_port,
+            port.protocol.clone(),
+        )
+    });
+    let mut links: Vec<PortLink> = Vec::new();
+    for port in sorted {
+        let tcp = port.protocol.is_empty() || port.protocol == "tcp";
+        let protocol = if tcp {
+            String::new()
+        } else {
+            format!("/{}", port.protocol)
+        };
+        let label = match port.public_port {
+            Some(public) => format!("{public}:{}{protocol}", port.private_port),
+            None => format!("{}{protocol}", port.private_port),
+        };
+        if links.iter().any(|link| link.label == label) {
+            continue;
+        }
+        let url = port
+            .public_port
+            .filter(|_| tcp)
+            .map(|public| format!("http://{}:{public}", url_host(port.host_ip.as_deref())));
+        links.push(PortLink { label, url });
+    }
+    links
+}
+
+fn url_host(host_ip: Option<&str>) -> String {
+    match host_ip.unwrap_or_default() {
+        "" | "0.0.0.0" | "::" | "127.0.0.1" | "::1" => "localhost".into(),
+        ip if ip.contains(':') => format!("[{ip}]"),
+        ip => ip.into(),
+    }
+}
+
 pub fn image_tags(image: &ImageSummary) -> String {
     let tags: Vec<&str> = image
         .tags
@@ -173,6 +228,43 @@ mod tests {
             status: "Up 2 hours".into(),
             ..ContainerSummary::default()
         }
+    }
+
+    #[test]
+    fn port_links_open_published_tcp_ports() {
+        let port = |host_ip: &str, public: Option<u16>, private: u16, protocol: &str| PortMapping {
+            host_ip: (!host_ip.is_empty()).then(|| host_ip.into()),
+            private_port: private,
+            public_port: public,
+            protocol: protocol.into(),
+        };
+        let links = port_links(&[
+            port("", None, 443, "tcp"),
+            port("::", Some(8081), 80, "tcp"),
+            port("0.0.0.0", Some(8081), 80, "tcp"),
+            port("0.0.0.0", Some(5353), 53, "udp"),
+            port("192.168.1.5", Some(8080), 80, "tcp"),
+        ]);
+        let pairs: Vec<(&str, Option<&str>)> = links
+            .iter()
+            .map(|link| (link.label.as_str(), link.url.as_deref()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("5353:53/udp", None),
+                ("8080:80", Some("http://192.168.1.5:8080")),
+                ("8081:80", Some("http://localhost:8081")),
+                ("443", None),
+            ]
+        );
+        assert_eq!(
+            port_links(&[port("fd00::5", Some(80), 80, "")])[0]
+                .url
+                .as_deref(),
+            Some("http://[fd00::5]:80")
+        );
+        assert!(port_links(&[]).is_empty());
     }
 
     #[test]

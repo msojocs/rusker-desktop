@@ -22,6 +22,9 @@ use rusker_desktop::container::ContainerDraft;
 use super::{form_field, Page, RuskerApp};
 use crate::ui::button;
 
+/// Room beside the scrolling form for an input's 3px focus ring.
+const FOCUS_RING_ROOM: f32 = 4.;
+
 type InputPair = (Entity<InputState>, Entity<InputState>);
 
 #[derive(Default)]
@@ -402,10 +405,15 @@ impl RuskerApp {
                     .child(error),
             );
         }
+        // The scroll area clips both axes; widen it into the dialog padding
+        // and pad the form back, so input focus rings (3px) are not cut off
+        // at the sides while the fields keep their width.
         div()
             .id("run-form")
             .max_h(px(560.))
             .overflow_y_scroll()
+            .mx(px(-FOCUS_RING_ROOM))
+            .px(px(FOCUS_RING_ROOM))
             .child(form)
     }
 

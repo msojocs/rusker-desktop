@@ -294,8 +294,8 @@ app.containers.cpu_usage:
   en: "Container CPU usage"
   zh-CN: "容器 CPU 使用率"
 app.containers.cpu_usage_tooltip:
-  en: "CPU used by running containers / CPU available to the Engine.\nSampled every 10 seconds.\n100% equals one logical CPU."
-  zh-CN: "运行中容器已用 CPU / Engine 可用 CPU。\n每 10 秒采样一次。\n100% 相当于一个逻辑 CPU。"
+  en: "CPU used by running containers / CPU available to the Engine.\n100% equals one logical CPU."
+  zh-CN: "运行中容器已用 CPU / Engine 可用 CPU。\n100% 相当于一个逻辑 CPU。"
 app.containers.cpu:
   en: "CPU (%)"
   zh-CN: "CPU (%)"
@@ -303,8 +303,8 @@ app.containers.memory_usage:
   en: "Container memory usage"
   zh-CN: "容器内存使用率"
 app.containers.memory_usage_tooltip:
-  en: "Memory used by running containers / total memory available to the Engine.\nSampled every 10 seconds.\nUsage excludes inactive file cache."
-  zh-CN: "运行中容器已用内存 / Engine 可用总内存。\n每 10 秒采样一次。\n已用内存不包含非活动文件缓存。"
+  en: "Memory used by running containers / total memory available to the Engine.\nUsage excludes inactive file cache."
+  zh-CN: "运行中容器已用内存 / Engine 可用总内存。\n已用内存不包含非活动文件缓存。"
 app.containers.memory:
   en: "Memory (used/limit)"
   zh-CN: "内存（已用/可用）"
@@ -845,3 +845,6 @@ app.proxy.current:
 app.list_separator:
   en: ", "
   zh-CN: "、"
+app.containers.show_all_ports:
+  en: "Show all ports (%{count})"
+  zh-CN: "显示全部端口（%{count}）"

@@ -1,7 +1,9 @@
 use std::{cmp::Ordering, rc::Rc};
 
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::{AnyElement, WeakEntity};
+use rusker_desktop::format::port_links;
 
 use super::*;
 
@@ -464,10 +466,7 @@ impl ContainerTable {
                     .child(container.image.clone())
                     .into_any_element()
             }
-            6 => div()
-                .truncate()
-                .child(format_port_bindings(&container.ports))
-                .into_any_element(),
+            6 => container_ports_cell(row_ix, &container.ports, running, cx),
             7 => {
                 let usage = if running {
                     app.container_stats
@@ -1157,6 +1156,101 @@ fn activate_container_row(weak: &WeakEntity<RuskerApp>, row: &ContainerListItem,
             _ = weak.update(cx, |this, cx| this.select_compose_project(project, cx));
         }
     }
+}
+
+/// Ports column: the first port as a link (published TCP ports open in the
+/// browser) and, with more ports, a "+N" opening the full list. A stopped
+/// container shows its configured ports as plain text: nothing listens yet.
+fn container_ports_cell(
+    row_ix: usize,
+    ports: &[rusker_desktop::model::PortMapping],
+    running: bool,
+    cx: &App,
+) -> AnyElement {
+    let mut links = port_links(ports);
+    if !running {
+        for link in &mut links {
+            link.url = None;
+        }
+    }
+    let Some(first) = links.first() else {
+        return div()
+            .text_color(cx.theme().muted_foreground)
+            .child("—")
+            .into_any_element();
+    };
+    let first = port_link(("container-port", row_ix), first, cx);
+    if links.len() == 1 {
+        return div().min_w_0().child(first).into_any_element();
+    }
+    let count = links.len();
+    // One line: table rows have a fixed height, so the remaining ports sit
+    // behind a compact "+N" on the same line instead of a second row.
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().min_w_0().child(first))
+        .child(
+            // Keep clicks in the popover trigger from opening the container.
+            div()
+                .id(("container-ports-more", row_ix))
+                .flex_shrink_0()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    Popover::new(("container-ports-popover", row_ix))
+                        .anchor(Anchor::TopLeft)
+                        .trigger(
+                            button(("container-ports-all", row_ix))
+                                .link()
+                                .xsmall()
+                                .px_0()
+                                .label(format!("+{}", count - 1))
+                                .tooltip(
+                                    t!("app.containers.show_all_ports", count = count).into_owned(),
+                                ),
+                        )
+                        .content(move |_, _, cx| {
+                            div().flex().flex_col().gap_2().children(
+                                links.iter().enumerate().map(|(ix, link)| {
+                                    port_link(("container-port-all", ix), link, cx)
+                                }),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// A port label; published TCP ports open their address in the browser.
+fn port_link(
+    id: impl Into<ElementId>,
+    link: &rusker_desktop::format::PortLink,
+    cx: &App,
+) -> AnyElement {
+    let label = div().truncate().child(link.label.clone());
+    let Some(url) = link.url.clone() else {
+        return div().flex().min_w_0().child(label).into_any_element();
+    };
+    let tooltip = url.clone();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .cursor_pointer()
+        .text_color(cx.theme().primary)
+        .hover(|style| style.underline())
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.open_url(&url);
+        })
+        .child(label)
+        .child(Icon::new(AssetIcon::ExternalLink).xsmall().flex_shrink_0())
+        .into_any_element()
 }
 
 fn centered_container_cell() -> Div {

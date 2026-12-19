@@ -282,6 +282,61 @@ impl DockerEngine {
         super::container_detail::sample_all(&self.client).await
     }
 
+    /// Shows stopped containers' configured ports, which the container list
+    /// leaves out. Best effort: a container that fails to inspect simply
+    /// shows no ports, as before.
+    async fn fill_stopped_ports(&self, containers: &mut [ContainerDto]) {
+        let stopped =
+            |container: &ContainerDto| !container.is_running() && container.ports.is_empty();
+        let missing: Vec<String> = {
+            let cache = CONFIGURED_PORTS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            containers
+                .iter()
+                .filter(|container| stopped(container) && !cache.contains_key(&container.id))
+                .map(|container| container.id.clone())
+                .collect()
+        };
+        let fetched: Vec<(String, Vec<PortMapping>)> = stream::iter(missing)
+            .map(|id| async move {
+                let inspect = timeout(REQUEST_TIMEOUT, self.client.inspect_container(&id, None))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let ports = configured_ports(
+                    inspect
+                        .host_config
+                        .as_ref()
+                        .and_then(|config| config.port_bindings.as_ref()),
+                    inspect
+                        .config
+                        .as_ref()
+                        .and_then(|config| config.exposed_ports.as_deref()),
+                );
+                Some((id, ports))
+            })
+            .buffer_unordered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+
+        let mut cache = CONFIGURED_PORTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.extend(fetched);
+        let ids: std::collections::HashSet<&str> = containers
+            .iter()
+            .map(|container| container.id.as_str())
+            .collect();
+        cache.retain(|id, _| ids.contains(id.as_str()));
+        for container in containers.iter_mut().filter(|container| stopped(container)) {
+            if let Some(ports) = cache.get(&container.id) {
+                container.ports = ports.clone();
+            }
+        }
+    }
+
     pub async fn snapshot(&self) -> Result<EngineSnapshot, EngineError> {
         let containers_options = ListContainersOptionsBuilder::default().all(true).build();
         // Top-level images only (like `docker images`), without
@@ -314,6 +369,7 @@ impl DockerEngine {
 
         let mut containers: Vec<ContainerDto> = containers.into_iter().map(container_dto).collect();
         containers.sort_by_cached_key(|container| container.name.to_lowercase());
+        self.fill_stopped_ports(&mut containers).await;
         let mut images: Vec<ImageDto> = images.into_iter().map(image_dto).collect();
         images.sort_by_cached_key(|image| image.tags.first().cloned().unwrap_or_default());
         let mut volumes: Vec<VolumeSummary> = volumes
@@ -1302,6 +1358,76 @@ fn volume_dto(volume: Volume) -> VolumeSummary {
     }
 }
 
+/// Configured ports of stopped containers, by container ID. The engine only
+/// lists ports for running containers, and a container's port configuration
+/// cannot change after it is created, so each one is inspected once.
+static CONFIGURED_PORTS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<PortMapping>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Ports a container was created with (`docker run -p` bindings and exposed
+/// ports), in the shape the engine lists for running containers. A binding
+/// without a fixed host port is shown unpublished; it gets one on start.
+pub(super) fn configured_ports(
+    port_bindings: Option<&HashMap<String, Option<Vec<PortBinding>>>>,
+    exposed_ports: Option<&[String]>,
+) -> Vec<PortMapping> {
+    let parse = |key: &str| {
+        let (port, protocol) = key.split_once('/').unwrap_or((key, "tcp"));
+        port.parse::<u16>()
+            .ok()
+            .map(|port| (port, protocol.to_string()))
+    };
+    let mut ports = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (key, bindings) in port_bindings.into_iter().flatten() {
+        let Some((private_port, protocol)) = parse(key) else {
+            continue;
+        };
+        seen.insert(key.as_str());
+        let bindings = bindings.as_deref().unwrap_or_default();
+        let published: Vec<PortMapping> = bindings
+            .iter()
+            .filter_map(|binding| {
+                let public = binding
+                    .host_port
+                    .as_deref()
+                    .and_then(|port| port.parse::<u16>().ok())
+                    .filter(|port| *port != 0)?;
+                Some(PortMapping {
+                    host_ip: binding.host_ip.clone().filter(|ip| !ip.is_empty()),
+                    private_port,
+                    public_port: Some(public),
+                    protocol: protocol.clone(),
+                })
+            })
+            .collect();
+        if published.is_empty() {
+            ports.push(PortMapping {
+                host_ip: None,
+                private_port,
+                public_port: None,
+                protocol,
+            });
+        } else {
+            ports.extend(published);
+        }
+    }
+    for key in exposed_ports.unwrap_or_default() {
+        if seen.contains(key.as_str()) {
+            continue;
+        }
+        if let Some((private_port, protocol)) = parse(key) {
+            ports.push(PortMapping {
+                host_ip: None,
+                private_port,
+                public_port: None,
+                protocol,
+            });
+        }
+    }
+    ports
+}
+
 pub(super) fn container_dto(container: ContainerSummary) -> ContainerDto {
     let id = container.id.unwrap_or_default();
     let name = container
@@ -1437,6 +1563,48 @@ mod tests {
         ContainerMount, ImageDetail, ImageLayer, COMPOSE_CONFIG_FILES_LABEL, COMPOSE_PROJECT_LABEL,
         COMPOSE_REPLACE_LABEL, COMPOSE_SERVICE_LABEL, COMPOSE_WORKING_DIR_LABEL,
     };
+
+    #[test]
+    fn stopped_containers_show_their_configured_ports() {
+        use super::configured_ports;
+        use crate::model::PortMapping;
+        use bollard::models::PortBinding;
+        use std::collections::HashMap;
+
+        let binding = |ip: &str, port: &str| PortBinding {
+            host_ip: Some(ip.into()),
+            host_port: Some(port.into()),
+        };
+        let bindings = HashMap::from([
+            (
+                "80/tcp".to_string(),
+                Some(vec![binding("0.0.0.0", "8080"), binding("::", "8080")]),
+            ),
+            // No fixed host port: assigned on start.
+            ("443/tcp".to_string(), Some(vec![binding("", "")])),
+            ("53/udp".to_string(), Some(vec![binding("", "5353")])),
+        ]);
+        let exposed = vec!["80/tcp".to_string(), "6379/tcp".to_string()];
+        let mut ports = configured_ports(Some(&bindings), Some(&exposed));
+        ports.sort_by_key(|port| (port.private_port, port.host_ip.clone()));
+        let port = |ip: Option<&str>, private, public, protocol: &str| PortMapping {
+            host_ip: ip.map(str::to_owned),
+            private_port: private,
+            public_port: public,
+            protocol: protocol.into(),
+        };
+        assert_eq!(
+            ports,
+            [
+                port(None, 53, Some(5353), "udp"),
+                port(Some("0.0.0.0"), 80, Some(8080), "tcp"),
+                port(Some("::"), 80, Some(8080), "tcp"),
+                port(None, 443, None, "tcp"),
+                port(None, 6379, None, "tcp"),
+            ]
+        );
+        assert!(configured_ports(None, None).is_empty());
+    }
 
     #[tokio::test]
     async fn pause_and_resume_use_lifecycle_endpoints_and_report_individual_failures() {
