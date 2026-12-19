@@ -258,16 +258,22 @@ fn table_row(cx: &App) -> Div {
 }
 
 fn header_row(cells: Vec<(String, Option<f32>)>, cx: &App) -> Div {
+    header_cells(
+        cells
+            .into_iter()
+            .map(|(label, width)| (label, cell(width)))
+            .collect(),
+        cx,
+    )
+}
+
+fn header_cells(cells: Vec<(String, Div)>, cx: &App) -> Div {
     table_row(cx)
         .min_h(px(36.))
         .text_xs()
         .font_medium()
         .text_color(cx.theme().muted_foreground)
-        .children(
-            cells
-                .into_iter()
-                .map(|(label, width)| cell(width).child(label)),
-        )
+        .children(cells.into_iter().map(|(label, cell)| cell.child(label)))
 }
 
 /// A cell: fixed width, or the remaining space when `None`.
@@ -278,14 +284,76 @@ fn cell(width: Option<f32>) -> Div {
     }
 }
 
-// Connection table column widths.
-const COL_CONTAINER: f32 = 150.;
-const COL_RULE: f32 = 130.;
-const COL_ACTION: f32 = 190.;
-const COL_BYTES: f32 = 84.;
-const COL_RATE: f32 = 120.;
-const COL_STATE: f32 = 110.;
+/// A connection table column: starts at `basis`, may shrink to `min` when
+/// the window is narrow and grow by `grow` when it is wide.
+#[derive(Clone, Copy)]
+struct Column {
+    basis: f32,
+    min: f32,
+    grow: f32,
+    shrink: f32,
+}
+
+impl Column {
+    const fn fixed(width: f32) -> Self {
+        Self {
+            basis: width,
+            min: width,
+            grow: 0.,
+            shrink: 0.,
+        }
+    }
+
+    fn cell(self) -> Div {
+        div()
+            .flex_basis(px(self.basis))
+            .flex_grow(self.grow)
+            .flex_shrink(self.shrink)
+            .min_w(px(self.min))
+            .truncate()
+    }
+}
+
+// Connection table columns. The target is the widest text and takes the
+// spare width; it also gives up less than the other text columns when the
+// window is narrow (shrink is weighted by basis × factor).
+const CONN_CONTAINER: Column = Column {
+    basis: 150.,
+    min: 100.,
+    grow: 0.,
+    shrink: 1.,
+};
+const CONN_TARGET: Column = Column {
+    basis: 260.,
+    min: 160.,
+    grow: 1.,
+    shrink: 0.5,
+};
+const CONN_RULE: Column = Column {
+    basis: 100.,
+    min: 60.,
+    grow: 0.,
+    shrink: 1.,
+};
+const CONN_ACTION: Column = Column {
+    basis: 190.,
+    min: 120.,
+    grow: 0.,
+    shrink: 1.,
+};
+const CONN_BYTES: Column = Column::fixed(72.);
+const CONN_RATE: Column = Column::fixed(110.);
+const CONN_STATE: Column = Column::fixed(80.);
+
+/// A text cell that shows its full text on hover when truncated.
+fn hover_cell(cell: Div, id: (&'static str, usize), text: String) -> impl IntoElement {
+    cell.id(id)
+        .child(text.clone())
+        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+}
 // Rule table column widths.
+const COL_CONTAINER: f32 = 150.;
+const COL_ACTION: f32 = 190.;
 const COL_CHECK: f32 = 28.;
 const COL_NAME: f32 = 140.;
 const COL_PORTS: f32 = 110.;
@@ -967,36 +1035,39 @@ impl RuskerApp {
         let send_rate: u64 = connections.active.iter().map(|c| c.send_rate).sum();
         let receive_rate: u64 = connections.active.iter().map(|c| c.receive_rate).sum();
 
-        let header = header_row(
+        let header = header_cells(
             vec![
                 (
                     t!("container_proxy.column.container").into_owned(),
-                    Some(COL_CONTAINER),
+                    CONN_CONTAINER.cell(),
                 ),
-                (t!("container_proxy.column.target").into_owned(), None),
+                (
+                    t!("container_proxy.column.target").into_owned(),
+                    CONN_TARGET.cell(),
+                ),
                 (
                     t!("container_proxy.column.rule").into_owned(),
-                    Some(COL_RULE),
+                    CONN_RULE.cell(),
                 ),
                 (
                     t!("container_proxy.column.action").into_owned(),
-                    Some(COL_ACTION),
+                    CONN_ACTION.cell(),
                 ),
                 (
                     t!("container_proxy.column.sent").into_owned(),
-                    Some(COL_BYTES),
+                    CONN_BYTES.cell(),
                 ),
                 (
                     t!("container_proxy.column.received").into_owned(),
-                    Some(COL_BYTES),
+                    CONN_BYTES.cell(),
                 ),
                 (
                     t!("container_proxy.column.rate").into_owned(),
-                    Some(COL_RATE),
+                    CONN_RATE.cell(),
                 ),
                 (
                     t!("container_proxy.column.state").into_owned(),
-                    Some(COL_STATE),
+                    CONN_STATE.cell(),
                 ),
             ],
             cx,
@@ -1154,32 +1225,34 @@ impl RuskerApp {
         };
         table_row(cx)
             .when(closed, |this| this.opacity(0.6))
+            .child(hover_cell(
+                CONN_CONTAINER.cell().text_color(container_color),
+                ("proxy-conn-container", row),
+                container,
+            ))
+            .child(hover_cell(
+                CONN_TARGET.cell().font_medium(),
+                ("proxy-conn-target", row),
+                format!("{}:{}", connection.host, connection.port),
+            ))
+            .child(CONN_RULE.cell().child(connection.rule_label.clone()))
+            .child(hover_cell(
+                CONN_ACTION.cell().text_color(action_color),
+                ("proxy-conn-action", row),
+                connection.action_label.clone(),
+            ))
+            .child(CONN_BYTES.cell().child(format_bytes(connection.sent)))
+            .child(CONN_BYTES.cell().child(format_bytes(connection.received)))
             .child(
-                cell(Some(COL_CONTAINER))
-                    .text_color(container_color)
-                    .child(container),
-            )
-            .child(
-                cell(None)
-                    .font_medium()
-                    .child(format!("{}:{}", connection.host, connection.port)),
-            )
-            .child(cell(Some(COL_RULE)).child(connection.rule_label.clone()))
-            .child(
-                cell(Some(COL_ACTION))
-                    .text_color(action_color)
-                    .child(connection.action_label.clone()),
-            )
-            .child(cell(Some(COL_BYTES)).child(format_bytes(connection.sent)))
-            .child(cell(Some(COL_BYTES)).child(format_bytes(connection.received)))
-            .child(
-                cell(Some(COL_RATE))
+                CONN_RATE
+                    .cell()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(rate),
             )
             .child(
-                cell(Some(COL_STATE))
+                CONN_STATE
+                    .cell()
                     // Row position: connection IDs restart with the helper.
                     .id(("proxy-conn-state", row))
                     .text_color(state_color)
