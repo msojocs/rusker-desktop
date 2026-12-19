@@ -51,6 +51,17 @@ use crate::ui::{
 };
 
 const POLL: Duration = Duration::from_secs(1);
+/// With closed connections hidden, a connection stays listed as closed
+/// this many seconds before it disappears.
+const CLOSED_LINGER: i64 = 3;
+
+/// Closed connections still shown while closed ones are hidden.
+fn lingering(connections: &ProxyConnections, now: i64) -> impl Iterator<Item = &ProxyConnection> {
+    connections
+        .recent
+        .iter()
+        .take_while(move |c| c.closed.is_some_and(|closed| now - closed <= CLOSED_LINGER))
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ProxyTab {
@@ -298,7 +309,13 @@ impl RuskerApp {
                     }
                     if let Some(host) = &this.runtime_host {
                         let latest = host.transparent_proxy_connections();
-                        if latest != this.container_proxy.connections {
+                        // Lingering closed rows must vanish on time even
+                        // when nothing else changes.
+                        let expiring = !this.container_proxy.show_closed
+                            && lingering(&this.container_proxy.connections, now())
+                                .next()
+                                .is_some();
+                        if latest != this.container_proxy.connections || expiring {
                             this.container_proxy.connections = latest;
                             cx.notify();
                         }
@@ -944,6 +961,8 @@ impl RuskerApp {
         let mut rows: Vec<&ProxyConnection> = connections.active.iter().collect();
         if show_closed {
             rows.extend(connections.recent.iter());
+        } else {
+            rows.extend(lingering(connections, now));
         }
         let send_rate: u64 = connections.active.iter().map(|c| c.send_rate).sum();
         let receive_rate: u64 = connections.active.iter().map(|c| c.receive_rate).sum();
