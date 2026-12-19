@@ -4,10 +4,20 @@
 //! One persistent multiplexed helper session serves all pipe clients. No TCP
 //! listener, per-client WSL command, or dependency on WSL networking mode.
 
-use std::{io, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    io,
+    pin::Pin,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
     sync::{Mutex, RwLock},
 };
@@ -159,7 +169,24 @@ fn create(first: bool) -> io::Result<NamedPipeServer> {
 }
 
 async fn relay(
-    mut pipe: NamedPipeServer,
+    pipe: NamedPipeServer,
+    host: &Arc<WslHost>,
+    lock: &RwLock<()>,
+    transport: &Transport,
+) -> io::Result<()> {
+    let gone = Arc::new(AtomicBool::new(false));
+    let result = relay_client(ClientPipe::new(pipe, gone.clone()), host, lock, transport).await;
+    // A client that stops reading a stream (`logs -f`, `stats`, attach…)
+    // just closes its end; dockerd's next output then fails to reach the
+    // pipe. That ends the connection normally and is not a relay failure.
+    match result {
+        Err(_) if gone.load(Ordering::Relaxed) => Ok(()),
+        result => result,
+    }
+}
+
+async fn relay_client(
+    mut pipe: ClientPipe<NamedPipeServer>,
     host: &Arc<WslHost>,
     lock: &RwLock<()>,
     transport: &Transport,
@@ -198,6 +225,67 @@ async fn relay(
 /// Enough for a request line; one read never waits for more than the client
 /// already sent.
 const FIRST_READ: usize = 8 * 1024;
+
+/// Windows errors for a pipe whose client closed its end: ERROR_BROKEN_PIPE,
+/// ERROR_NO_DATA ("the pipe is being closed"), ERROR_PIPE_NOT_CONNECTED.
+fn is_client_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe
+        || matches!(error.raw_os_error(), Some(109 | 232 | 233))
+}
+
+/// The client side of a relayed connection. Records when an error means the
+/// client went away, so the relay can tell that from a real failure.
+struct ClientPipe<T> {
+    inner: T,
+    gone: Arc<AtomicBool>,
+}
+
+impl<T> ClientPipe<T> {
+    fn new(inner: T, gone: Arc<AtomicBool>) -> Self {
+        Self { inner, gone }
+    }
+
+    fn check<R>(&self, poll: Poll<io::Result<R>>) -> Poll<io::Result<R>> {
+        if let Poll::Ready(Err(error)) = &poll {
+            if is_client_gone(error) {
+                self.gone.store(true, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ClientPipe<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.check(poll)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ClientPipe<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.check(poll)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        self.check(poll)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.check(poll)
+    }
+}
 
 /// Whether a connection opens with `GET /[vX.Y/]events`, Docker's event
 /// stream. Anything else (or a request line not yet complete) counts as a
@@ -285,6 +373,63 @@ mod transport_tests;
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    /// A pipe end whose every operation fails with `error`.
+    struct Failing(fn() -> io::Error);
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err((self.0)()))
+        }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err((self.0)()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err((self.0)()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err((self.0)()))
+        }
+    }
+
+    #[tokio::test]
+    async fn client_pipe_flags_only_client_disconnects() {
+        // ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED.
+        for error in [
+            (|| io::Error::from_raw_os_error(109)) as fn() -> io::Error,
+            || io::Error::from_raw_os_error(232),
+            || io::Error::from_raw_os_error(233),
+        ] {
+            let gone = Arc::new(AtomicBool::new(false));
+            let mut pipe = ClientPipe::new(Failing(error), gone.clone());
+            assert!(pipe.write_all(b"data").await.is_err());
+            assert!(gone.load(Ordering::Relaxed), "{}", error());
+
+            let gone = Arc::new(AtomicBool::new(false));
+            let mut pipe = ClientPipe::new(Failing(error), gone.clone());
+            assert!(pipe.read(&mut [0; 4]).await.is_err());
+            assert!(gone.load(Ordering::Relaxed), "{}", error());
+        }
+        // Anything else is a real failure and must still be reported.
+        let gone = Arc::new(AtomicBool::new(false));
+        let mut pipe = ClientPipe::new(
+            Failing(|| io::Error::from_raw_os_error(5)), // ERROR_ACCESS_DENIED
+            gone.clone(),
+        );
+        assert!(pipe.write_all(b"data").await.is_err());
+        assert!(!gone.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn only_event_subscriptions_skip_resource_saver_tracking() {
