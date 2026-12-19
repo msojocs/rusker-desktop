@@ -46,7 +46,9 @@ use super::{
     volumes::{dialog_error, dialog_footer},
     CalloutKind, Page, PointerCursor as _, RuskerApp,
 };
-use crate::ui::{button, confirmation_footer, muted, outlined_panel, stat_card};
+use crate::ui::{
+    button, confirmation_footer, muted, outlined_panel, page_bar, page_title, stat_card,
+};
 
 const POLL: Duration = Duration::from_secs(1);
 
@@ -795,58 +797,46 @@ impl RuskerApp {
             ProxyTab::Servers => self.render_proxy_servers(cx),
         };
 
-        div()
+        let bar = page_bar(cx)
+            .child(page_title(t!("app.page.container_proxy").into_owned()))
+            .child(
+                Switch::new("tproxy-enabled")
+                    .checked(settings.enabled)
+                    .disabled(!managed)
+                    .pointer(managed)
+                    .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                        let enabled = *enabled;
+                        this.update_transparent_proxy(|settings| settings.enabled = enabled, cx);
+                    })),
+            )
+            .child(self.render_proxy_status(status.as_ref(), cx))
+            .child(div().flex_1())
+            .child(
+                button("add-proxy-server")
+                    .outline()
+                    .icon(IconName::Plus)
+                    .label(t!("container_proxy.action.add_server"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_server_dialog(None, window, cx);
+                    })),
+            )
+            .child(
+                button("add-proxy-rule")
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label(t!("container_proxy.action.add_rule"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_rule_dialog(None, window, cx);
+                    })),
+            );
+
+        let content = div()
             .flex_1()
             .min_h_0()
             .p_6()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        Switch::new("tproxy-enabled")
-                            .checked(settings.enabled)
-                            .disabled(!managed)
-                            .pointer(managed)
-                            .on_change(cx.listener(|this, enabled: &bool, _, cx| {
-                                let enabled = *enabled;
-                                this.update_transparent_proxy(
-                                    |settings| settings.enabled = enabled,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .child(t!("container_proxy.enable").into_owned()),
-                    )
-                    .child(self.render_proxy_status(status.as_ref(), cx))
-                    .child(div().flex_1())
-                    .child(
-                        button("add-proxy-server")
-                            .outline()
-                            .icon(IconName::Plus)
-                            .label(t!("container_proxy.action.add_server"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_server_dialog(None, window, cx);
-                            })),
-                    )
-                    .child(
-                        button("add-proxy-rule")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label(t!("container_proxy.action.add_rule"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_rule_dialog(None, window, cx);
-                            })),
-                    ),
-            )
             .child(muted(
                 if managed {
                     t!("container_proxy.description")
@@ -906,7 +896,15 @@ impl RuskerApp {
                         });
                     }),
             )
-            .child(body)
+            .child(body);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(content)
     }
 
     fn render_proxy_status(&self, status: Option<&(bool, Option<String>)>, cx: &App) -> Div {

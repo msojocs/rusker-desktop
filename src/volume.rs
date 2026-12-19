@@ -220,9 +220,95 @@ pub fn clone_name(source: &str, existing: &[VolumeSummary]) -> String {
         .expect("unbounded range always yields a free name")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VolumeSortKey {
+    #[default]
+    Name,
+    Created,
+    Size,
+}
+
+/// Volume list order. The default (name ascending) matches the order the
+/// engine snapshot is already in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VolumeSort {
+    pub key: VolumeSortKey,
+    pub descending: bool,
+}
+
+impl VolumeSort {
+    /// Sorts `volumes` in place. Sizes come from `sizes`; volumes whose size
+    /// is not known yet stay at the end in either direction.
+    pub fn apply(self, volumes: &mut [VolumeSummary], sizes: &HashMap<String, u64>) {
+        let by_name = |a: &VolumeSummary, b: &VolumeSummary| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        };
+        let directed = |ordering: std::cmp::Ordering| {
+            if self.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        };
+        volumes.sort_by(|a, b| match self.key {
+            VolumeSortKey::Name => directed(by_name(a, b)),
+            VolumeSortKey::Created => {
+                directed(a.created.cmp(&b.created)).then_with(|| by_name(a, b))
+            }
+            VolumeSortKey::Size => match (sizes.get(&a.name), sizes.get(&b.name)) {
+                (Some(x), Some(y)) => directed(x.cmp(y)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| by_name(a, b)),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn volume(name: &str, created: i64) -> VolumeSummary {
+        VolumeSummary {
+            name: name.into(),
+            driver: "local".into(),
+            mountpoint: String::new(),
+            scope: "local".into(),
+            created,
+            labels: Vec::new(),
+        }
+    }
+
+    fn names(volumes: &[VolumeSummary]) -> Vec<&str> {
+        volumes.iter().map(|volume| volume.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sorts_volumes_by_name_created_and_size() {
+        let mut volumes = vec![volume("b", 3), volume("A", 1), volume("c", 2)];
+        let sizes = HashMap::from([("A".to_string(), 10), ("c".to_string(), 30)]);
+
+        VolumeSort::default().apply(&mut volumes, &sizes);
+        assert_eq!(names(&volumes), ["A", "b", "c"]);
+
+        let sort = |key, descending| VolumeSort { key, descending };
+        sort(VolumeSortKey::Name, true).apply(&mut volumes, &sizes);
+        assert_eq!(names(&volumes), ["c", "b", "A"]);
+
+        sort(VolumeSortKey::Created, false).apply(&mut volumes, &sizes);
+        assert_eq!(names(&volumes), ["A", "c", "b"]);
+
+        // Unknown sizes ("b") stay last in both directions.
+        sort(VolumeSortKey::Size, false).apply(&mut volumes, &sizes);
+        assert_eq!(names(&volumes), ["A", "c", "b"]);
+        sort(VolumeSortKey::Size, true).apply(&mut volumes, &sizes);
+        assert_eq!(names(&volumes), ["c", "A", "b"]);
+    }
 
     #[test]
     fn validates_volume_names_like_the_engine() {

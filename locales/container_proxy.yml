@@ -1,7 +1,4 @@
 _version: 2
-container_proxy.enable:
-  en: "Transparent proxy"
-  zh-CN: "透明代理"
 container_proxy.description:
   en: "Routes container connections inside the WSL2 VM by your rules, Proxifier style, also for programs that ignore proxy environment variables. Proxied connections leave through Windows via the chosen proxy server. Changes apply at once, to running containers too. Only connections handled by the proxy are listed; direct ones stay in the kernel."
   zh-CN: "参照 Proxifier，在 WSL2 虚拟机内按规则接管容器连接，不读取代理环境变量的程序同样生效。走代理的连接经 Windows 通过所选代理服务器发出。修改立即生效，运行中的容器也生效。列表只显示经过代理处理的连接，直连流量留在内核中，不会列出。"

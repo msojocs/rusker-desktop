@@ -48,22 +48,32 @@ pub fn confirmation_footer(
         )
 }
 
-pub fn page_header(
-    title: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-    cx: &App,
-) -> Div {
+/// Fixed-height bar at the top of a page, holding its title and the page's
+/// primary actions. Callers add the children (start with [`page_title`]).
+pub fn page_bar(cx: &App) -> Div {
     div()
+        .h(px(60.))
+        .w_full()
+        .flex_shrink_0()
+        .px_6()
+        .border_b_1()
+        .border_color(cx.theme().border)
         .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_2xl().font_semibold().child(title.into()))
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(description.into()),
-        )
+        .items_center()
+        .gap_3()
+}
+
+/// Page title for [`page_bar`].
+pub fn page_title(title: impl Into<SharedString>) -> Div {
+    div().text_lg().font_semibold().child(title.into())
+}
+
+/// Muted one-line summary shown next to a [`page_title`].
+pub fn page_summary(summary: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(summary.into())
 }
 
 pub fn stat_card(

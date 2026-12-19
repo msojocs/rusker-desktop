@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use super::*;
 use crate::app::{
-    table_control_cell, table_control_header_cell, table_horizontal_scrollbar, TABLE_CHECK_COLUMN,
-    TABLE_STATUS_COLUMN,
+    table_control_cell, table_control_header_cell, table_horizontal_scrollbar,
+    table_text_header_cell, TABLE_CHECK_COLUMN, TABLE_STATUS_COLUMN,
 };
 
 pub(crate) struct ImageTables {
@@ -374,7 +374,7 @@ impl TableDelegate for ImageTable {
             1 => table_control_cell()
                 .w(self.column(col_ix, cx).width)
                 .flex_shrink_0(),
-            _ => div().size_full(),
+            _ => table_text_header_cell(),
         };
         if col_ix != 0 {
             return cell

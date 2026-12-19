@@ -2,15 +2,15 @@ use std::rc::Rc;
 
 use gpui_kit::component::{
     scroll::Scrollbar,
-    table::{Column, DataTable, TableDelegate, TableState},
+    table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
     Size,
 };
 use gpui_kit::{App, AppContext as _, Entity, Pixels, Stateful, WeakEntity};
 
 use super::*;
 use crate::app::{
-    table_control_cell, table_control_header_cell, table_horizontal_scrollbar, TABLE_CHECK_COLUMN,
-    TABLE_STATUS_COLUMN,
+    table_control_cell, table_control_header_cell, table_horizontal_scrollbar,
+    table_text_header_cell, TABLE_CHECK_COLUMN, TABLE_STATUS_COLUMN,
 };
 
 const VOLUME_ACTIONS_COLUMN: f32 = 92.;
@@ -31,7 +31,6 @@ impl VolumeTables {
                 .row_selectable(false)
                 .col_selectable(false)
                 .col_movable(false)
-                .sortable(false)
         });
         let vertical_scroll_handle = main.read(cx).vertical_scroll_handle.clone();
         let actions = cx.new(|cx| {
@@ -50,6 +49,7 @@ impl VolumeTables {
         &self,
         rows: Vec<VolumeSummary>,
         no_volumes: bool,
+        sort: VolumeSort,
         cx: &mut Context<RuskerApp>,
     ) -> Div {
         let rows = Rc::new(rows);
@@ -57,6 +57,7 @@ impl VolumeTables {
             let delegate = table.delegate_mut();
             delegate.rows = rows.clone();
             delegate.no_volumes = no_volumes;
+            delegate.sort = sort;
         });
         self.actions.update(cx, |table, _| {
             table.delegate_mut().rows = rows;
@@ -126,6 +127,7 @@ impl VolumeTables {
 struct VolumeTable {
     weak: WeakEntity<RuskerApp>,
     rows: Rc<Vec<VolumeSummary>>,
+    sort: VolumeSort,
     no_volumes: bool,
 }
 
@@ -136,7 +138,18 @@ impl VolumeTable {
         Self {
             weak,
             rows: Rc::new(Vec::new()),
+            sort: VolumeSort::default(),
             no_volumes: true,
+        }
+    }
+
+    fn sort_column(&self, key: VolumeSortKey) -> ColumnSort {
+        if self.sort.key != key {
+            ColumnSort::Default
+        } else if self.sort.descending {
+            ColumnSort::Descending
+        } else {
+            ColumnSort::Ascending
         }
     }
 }
@@ -163,16 +176,52 @@ impl TableDelegate for VolumeTable {
             1 => control("usage", TABLE_STATUS_COLUMN),
             2 => Column::new("name", t!("volumes.column.name"))
                 .width(px(320.))
-                .min_width(px(NAME_COLUMN_MIN)),
+                .min_width(px(NAME_COLUMN_MIN))
+                .sort(self.sort_column(VolumeSortKey::Name)),
             3 => Column::new("created", t!("volumes.column.created"))
                 .width(px(DATE_COLUMN))
-                .min_width(px(120.)),
+                .min_width(px(120.))
+                .sort(self.sort_column(VolumeSortKey::Created)),
             4 => Column::new("size", t!("volumes.column.size"))
                 .width(px(SIZE_COLUMN))
                 .min_width(px(80.))
-                .text_right(),
+                .text_right()
+                .sort(self.sort_column(VolumeSortKey::Size)),
             _ => unreachable!(),
         }
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let key = match col_ix {
+            2 => VolumeSortKey::Name,
+            3 => VolumeSortKey::Created,
+            4 => VolumeSortKey::Size,
+            _ => return,
+        };
+        self.sort = match sort {
+            ColumnSort::Ascending => VolumeSort {
+                key,
+                descending: false,
+            },
+            ColumnSort::Descending => VolumeSort {
+                key,
+                descending: true,
+            },
+            // Leaving a column's sort returns to the default order.
+            ColumnSort::Default => VolumeSort::default(),
+        };
+        let sort = self.sort;
+        // The list re-sorts on the next render, with the current sizes.
+        _ = self.weak.update(cx, |this, cx| {
+            this.volumes.sort = sort;
+            cx.notify();
+        });
     }
 
     fn render_th(
@@ -186,7 +235,7 @@ impl TableDelegate for VolumeTable {
             1 => table_control_cell()
                 .w(self.column(col_ix, cx).width)
                 .flex_shrink_0(),
-            _ => div().size_full(),
+            _ => table_text_header_cell(),
         };
         if col_ix != 0 {
             return cell
@@ -291,8 +340,21 @@ impl TableDelegate for VolumeTable {
                     .weak
                     .upgrade()
                     .is_some_and(|app| app.read(cx).snapshot.volume_in_use(&row.name));
+                let label = if in_use {
+                    t!("volumes.status.in_use_short")
+                } else {
+                    t!("volumes.status.unused")
+                }
+                .into_owned();
                 table_control_cell()
-                    .child(usage_dot(in_use, cx))
+                    .child(
+                        usage_dot(in_use, cx)
+                            .id(SharedString::from(format!("volume-usage-{}", row.name)))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                    .build(window, cx)
+                            }),
+                    )
                     .into_any_element()
             }
             2 => div()
@@ -371,7 +433,7 @@ impl TableDelegate for VolumeActionsTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         div()
-            .h_full()
+            .h(Size::Large.table_row_height())
             .flex()
             .items_center()
             .px_2()

@@ -54,7 +54,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ui::theme::change_theme;
-use crate::ui::{button, detail_row, empty_state, muted, outlined_panel, section_panel, stat_card};
+use crate::ui::{
+    button, detail_row, empty_state, muted, outlined_panel, page_bar, page_summary, page_title,
+    section_panel, stat_card,
+};
 
 mod compose_config;
 mod compose_detail;
@@ -1925,17 +1928,9 @@ impl RuskerApp {
     }
 
     fn render_header(&self, show_refresh: bool, cx: &mut Context<Self>) -> Div {
-        div()
-            .h(px(60.))
-            .w_full()
-            .flex_shrink_0()
-            .px_6()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .flex()
-            .items_center()
+        page_bar(cx)
             .justify_between()
-            .child(div().text_lg().font_semibold().child(self.page.title()))
+            .child(page_title(self.page.title()))
             .when(show_refresh, |this| {
                 this.child(
                     button("refresh")
@@ -1997,93 +1992,99 @@ impl RuskerApp {
 
     fn render_overview(&self, cx: &mut Context<Self>) -> Div {
         let engine = &self.snapshot.engine;
-        div().flex_1().min_h_0().child(
-            div()
-                .id("overview-page")
-                .size_full()
-                .overflow_y_scroll()
-                .p_6()
-                .child(
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(page_bar(cx).child(page_title(t!("app.overview.heading"))))
+            .child(
+                div().flex_1().min_h_0().child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_6()
+                        .id("overview-page")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p_6()
                         .child(
                             div()
-                                .text_2xl()
-                                .font_semibold()
-                                .child(t!("app.overview.heading")),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .gap_4()
-                                .child(stat_card(
-                                    t!("app.overview.all_containers"),
-                                    self.snapshot.containers.len().to_string(),
-                                    t!("app.overview.all_containers_detail"),
-                                    cx,
-                                ))
-                                .child(stat_card(
-                                    t!("app.overview.running"),
-                                    self.snapshot.running_containers().to_string(),
-                                    t!(
-                                        "app.overview.not_running",
-                                        count = self.snapshot.stopped_containers()
-                                    ),
-                                    cx,
-                                ))
-                                .child(stat_card(
-                                    t!("app.overview.images"),
-                                    self.snapshot.images.len().to_string(),
-                                    t!("app.overview.images_detail"),
-                                    cx,
-                                ))
-                                .child(stat_card(
-                                    t!("app.overview.volumes"),
-                                    self.snapshot.volumes.len().to_string(),
-                                    t!(
-                                        "app.overview.volumes_in_use",
-                                        count = self
-                                            .snapshot
-                                            .volumes
-                                            .iter()
-                                            .filter(|volume| self
-                                                .snapshot
-                                                .volume_in_use(&volume.name))
-                                            .count()
-                                    ),
-                                    cx,
-                                )),
-                        )
-                        .when(self.offers_desktop_import(), |this| {
-                            this.child(self.render_import_guide(cx))
-                        })
-                        .child(
-                            outlined_panel(cx)
-                                .p_5()
                                 .flex()
                                 .flex_col()
-                                .gap_4()
+                                .gap_6()
                                 .child(
                                     div()
-                                        .text_lg()
-                                        .font_semibold()
-                                        .child(t!("app.overview.engine_info")),
+                                        .w_full()
+                                        .flex()
+                                        .gap_4()
+                                        .child(stat_card(
+                                            t!("app.overview.all_containers"),
+                                            self.snapshot.containers.len().to_string(),
+                                            t!("app.overview.all_containers_detail"),
+                                            cx,
+                                        ))
+                                        .child(stat_card(
+                                            t!("app.overview.running"),
+                                            self.snapshot.running_containers().to_string(),
+                                            t!(
+                                                "app.overview.not_running",
+                                                count = self.snapshot.stopped_containers()
+                                            ),
+                                            cx,
+                                        ))
+                                        .child(stat_card(
+                                            t!("app.overview.images"),
+                                            self.snapshot.images.len().to_string(),
+                                            t!("app.overview.images_detail"),
+                                            cx,
+                                        ))
+                                        .child(stat_card(
+                                            t!("app.overview.volumes"),
+                                            self.snapshot.volumes.len().to_string(),
+                                            t!(
+                                                "app.overview.volumes_in_use",
+                                                count = self
+                                                    .snapshot
+                                                    .volumes
+                                                    .iter()
+                                                    .filter(|volume| self
+                                                        .snapshot
+                                                        .volume_in_use(&volume.name))
+                                                    .count()
+                                            ),
+                                            cx,
+                                        )),
                                 )
-                                .child(detail_row(t!("app.name"), engine.name.clone(), cx))
-                                .child(detail_row("Engine", engine.version.clone(), cx))
-                                .child(detail_row("API", engine.api_version.clone(), cx))
-                                .child(detail_row(
-                                    t!("app.os"),
-                                    engine.operating_system.clone(),
-                                    cx,
-                                ))
-                                .child(detail_row(t!("app.arch"), engine.architecture.clone(), cx)),
+                                .when(self.offers_desktop_import(), |this| {
+                                    this.child(self.render_import_guide(cx))
+                                })
+                                .child(
+                                    outlined_panel(cx)
+                                        .p_5()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .text_lg()
+                                                .font_semibold()
+                                                .child(t!("app.overview.engine_info")),
+                                        )
+                                        .child(detail_row(t!("app.name"), engine.name.clone(), cx))
+                                        .child(detail_row("Engine", engine.version.clone(), cx))
+                                        .child(detail_row("API", engine.api_version.clone(), cx))
+                                        .child(detail_row(
+                                            t!("app.os"),
+                                            engine.operating_system.clone(),
+                                            cx,
+                                        ))
+                                        .child(detail_row(
+                                            t!("app.arch"),
+                                            engine.architecture.clone(),
+                                            cx,
+                                        )),
+                                ),
                         ),
                 ),
-        )
+            )
     }
 
     fn render_containers(&self, cx: &mut Context<Self>) -> Div {
@@ -2168,26 +2169,16 @@ impl RuskerApp {
             format_memory_usage(used, self.snapshot.engine.memory_bytes)
         };
 
-        let title = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .text_2xl()
-                    .font_semibold()
-                    .child(t!("app.page.containers")),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t!(
-                        "app.containers.summary",
-                        running = running,
-                        total = all_containers.len()
-                    )),
-            )
+        let title = page_bar(cx)
+            .child(page_title(t!("app.page.containers")))
+            .child(page_summary(
+                t!(
+                    "app.containers.summary",
+                    running = running,
+                    total = all_containers.len()
+                ),
+                cx,
+            ))
             .child(div().flex_1())
             .child(
                 list_action_button("refresh-containers", cx.theme().primary, cx)
@@ -2302,20 +2293,27 @@ impl RuskerApp {
         div()
             .flex_1()
             .min_h_0()
-            .p_6()
             .flex()
             .flex_col()
-            .gap_4()
             .child(title)
-            .child(usage_row)
-            .child(toolbar)
-            .child(self.container_tables.render(
-                group_container_list(containers),
-                empty,
-                &self.compose_projects_expanded,
-                cx,
-            ))
-            .child(footer)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(usage_row)
+                    .child(toolbar)
+                    .child(self.container_tables.render(
+                        group_container_list(containers),
+                        empty,
+                        &self.compose_projects_expanded,
+                        cx,
+                    ))
+                    .child(footer),
+            )
     }
 
     /// Container detail page: breadcrumb, identity header with the Docker
@@ -3061,10 +3059,17 @@ impl Render for RuskerApp {
         };
         let mut content = div().flex_1().min_w_0().h_full().flex().flex_col();
         if transition.is_none() {
-            // The container pages carry their own Docker Desktop-style title
-            // row (list) or breadcrumb (detail).
-            if self.page != Page::Containers {
-                content = content.child(self.render_header(phase.is_none(), cx));
+            // These pages carry their own title row (list) or breadcrumb
+            // (detail) in the page body.
+            let own_title = matches!(
+                self.page,
+                Page::Overview | Page::Containers | Page::Volumes | Page::ContainerProxy
+            );
+            if !own_title {
+                // The images page has its own refresh button next to the
+                // last-refresh time, so the header one would be a duplicate.
+                let show_refresh = phase.is_none() && self.page != Page::Images;
+                content = content.child(self.render_header(show_refresh, cx));
             }
         }
 
@@ -3157,6 +3162,19 @@ fn table_control_cell() -> Div {
         .h(Size::Large.table_row_height())
         .flex()
         .items_center()
+        .justify_center()
+}
+
+/// Header cell for a text column, vertically centered. Percentage heights are
+/// not resolved on the table's first layout pass, so it uses the definite row
+/// height. A column flex keeps the name full width, so the column's text
+/// alignment (e.g. right) still applies.
+fn table_text_header_cell() -> Div {
+    div()
+        .w_full()
+        .h(Size::Large.table_row_height())
+        .flex()
+        .flex_col()
         .justify_center()
 }
 

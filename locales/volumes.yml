@@ -155,9 +155,6 @@ volumes.list.no_match:
 volumes.list.empty_hint:
   en: "Click \"Create Volume\" to make one, or adjust the search filters."
   zh-CN: "点击“创建卷”新建一个，或调整搜索条件。"
-volumes.list.summary:
-  en: "%{total} total, %{shown} shown. A solid dot means the volume is in use by a container."
-  zh-CN: "共 %{total} 个，当前显示 %{shown} 个。实心圆点表示正被容器使用。"
 volumes.list.clear_selection:
   en: "Clear selection"
   zh-CN: "取消选择"
@@ -179,6 +176,9 @@ volumes.list.showing:
 volumes.status.unused:
   en: "Unused"
   zh-CN: "未使用"
+volumes.status.in_use_short:
+  en: "In use"
+  zh-CN: "使用中"
 volumes.status.in_use:
   en: "In use (%{count} containers)"
   zh-CN: "使用中（%{count} 个容器）"

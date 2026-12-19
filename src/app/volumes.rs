@@ -30,7 +30,8 @@ use rusker_desktop::{
     model::{Revision, VolumeEntry, VolumeEntryKind, VolumeSummary},
     volume::{
         clone_name, export_file_name, join_relative, unused_volumes, validate_volume_name,
-        volume_matches, DirectoryListing, HELPER_IMAGE, MAX_DIRECTORY_ENTRIES,
+        volume_matches, DirectoryListing, VolumeSort, VolumeSortKey, HELPER_IMAGE,
+        MAX_DIRECTORY_ENTRIES,
     },
 };
 use time::OffsetDateTime;
@@ -38,7 +39,8 @@ use tokio::task::JoinHandle;
 
 use super::{await_engine, form_field, list_action_button, Page, PointerCursor as _, RuskerApp};
 use crate::ui::{
-    button, confirmation_footer, detail_row, empty_state, muted, page_header, section_panel,
+    button, confirmation_footer, detail_row, empty_state, muted, page_bar, page_title,
+    section_panel,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -80,6 +82,8 @@ pub(super) struct VolumeState {
     tree_tasks: HashMap<String, Task<()>>,
     dialog_error: Option<String>,
     prompt_task: Option<Task<()>>,
+    /// Column order of the volume list.
+    sort: VolumeSort,
     /// Volumes ticked in the list for batch deletion.
     checked: HashSet<String>,
     exports: Vec<ExportRecord>,
@@ -806,13 +810,14 @@ impl RuskerApp {
 
     fn render_volume_list(&self, cx: &mut Context<Self>) -> Div {
         let query = self.search_input.read(cx).value().to_string();
-        let volumes: Vec<VolumeSummary> = self
+        let mut volumes: Vec<VolumeSummary> = self
             .snapshot
             .volumes
             .iter()
             .filter(|volume| volume_matches(volume, &query))
             .cloned()
             .collect();
+        self.volumes.sort.apply(&mut volumes, &self.volumes.sizes);
         let busy = self.busy.is_some();
         let mut checked: Vec<String> = self.volumes.checked.iter().cloned().collect();
         checked.sort();
@@ -821,26 +826,22 @@ impl RuskerApp {
             .map(|volume| volume.name.clone())
             .collect();
 
-        let panel =
-            self.volumes_table
-                .render(volumes.clone(), self.snapshot.volumes.is_empty(), cx);
+        let panel = self.volumes_table.render(
+            volumes.clone(),
+            self.snapshot.volumes.is_empty(),
+            self.volumes.sort,
+            cx,
+        );
 
-        div()
+        let bar = page_bar(cx).child(page_title(t!("volumes.title")));
+
+        let body = div()
             .flex_1()
             .min_h_0()
             .p_6()
             .flex()
             .flex_col()
             .gap_4()
-            .child(page_header(
-                t!("volumes.title"),
-                t!(
-                    "volumes.list.summary",
-                    total = self.snapshot.volumes.len(),
-                    shown = volumes.len()
-                ),
-                cx,
-            ))
             .child(
                 div()
                     .flex()
@@ -909,7 +910,15 @@ impl RuskerApp {
                     .flex()
                     .justify_end()
                     .child(muted(t!("volumes.list.showing", count = volumes.len()), cx)),
-            )
+            );
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(body)
     }
 
     fn render_volume_detail(&self, volume: &VolumeSummary, cx: &mut Context<Self>) -> Div {
