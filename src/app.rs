@@ -314,6 +314,8 @@ pub struct RuskerApp {
     container_actions: container_actions::ContainerActions,
     container_navigation: ContainerNavigation,
     compose_config_view: Option<Entity<compose_config::ComposeConfigView>>,
+    /// Column order of the container list; `None` keeps the engine order.
+    containers_sort: Option<containers::ContainerSort>,
     /// Container list shows only running containers.
     containers_running_only: bool,
     /// IDs ticked for batch removal in the container list.
@@ -546,6 +548,7 @@ impl RuskerApp {
             container_actions: container_actions::ContainerActions::default(),
             container_navigation: ContainerNavigation::default(),
             compose_config_view: None,
+            containers_sort: None,
             containers_running_only: false,
             containers_checked: HashSet::new(),
             compose_projects_expanded: HashSet::new(),
@@ -2290,6 +2293,18 @@ impl RuskerApp {
             .text_color(cx.theme().muted_foreground)
             .child(t!("app.containers.shown", count = shown));
 
+        let mut list = group_container_list(containers);
+        if let Some(sort) = self.containers_sort {
+            let usage = |container: &ContainerSummary| {
+                container
+                    .is_running()
+                    .then(|| self.container_stats.latest(&container.id))
+                    .flatten()
+                    .map(|stats| (stats.cpu_percent, stats.memory_bytes))
+            };
+            sort.apply(&mut list, &usage);
+        }
+
         div()
             .flex_1()
             .min_h_0()
@@ -2307,9 +2322,10 @@ impl RuskerApp {
                     .child(usage_row)
                     .child(toolbar)
                     .child(self.container_tables.render(
-                        group_container_list(containers),
+                        list,
                         empty,
                         &self.compose_projects_expanded,
+                        self.containers_sort,
                         cx,
                     ))
                     .child(footer),
@@ -3150,7 +3166,7 @@ const CONTAINER_NAME_COLUMN: f32 = 160.;
 const CONTAINER_ID_COLUMN: f32 = 108.;
 const CONTAINER_IMAGE_COLUMN: f32 = 160.;
 const CONTAINER_PORTS_COLUMN: f32 = 88.;
-const CONTAINER_CPU_COLUMN: f32 = 152.;
+const CONTAINER_CPU_COLUMN: f32 = 104.;
 const CONTAINER_MEMORY_COLUMN: f32 = 152.;
 const CONTAINER_CREATED_COLUMN: f32 = 88.;
 const CONTAINER_ACTIONS_COLUMN: f32 = 108.;

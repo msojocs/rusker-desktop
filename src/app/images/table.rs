@@ -318,7 +318,8 @@ impl TableDelegate for ImageTable {
                 .sort(self.sort_column(ImageSortKey::Tag)),
             4 => Column::new("id", t!("images.column.id"))
                 .width(px(ID_COLUMN))
-                .min_width(px(80.)),
+                .min_width(px(80.))
+                .sort(self.sort_column(ImageSortKey::Id)),
             5 => Column::new("created", t!("images.column.created"))
                 .width(px(CREATED_COLUMN))
                 .min_width(px(80.))
@@ -342,6 +343,7 @@ impl TableDelegate for ImageTable {
         let key = match col_ix {
             2 => ImageSortKey::Name,
             3 => ImageSortKey::Tag,
+            4 => ImageSortKey::Id,
             5 => ImageSortKey::Created,
             6 => ImageSortKey::Size,
             _ => return,

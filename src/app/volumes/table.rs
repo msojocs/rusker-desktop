@@ -5,7 +5,7 @@ use gpui_kit::component::{
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
     Size,
 };
-use gpui_kit::{App, AppContext as _, Entity, Pixels, Stateful, WeakEntity};
+use gpui_kit::{canvas, App, AppContext as _, Entity, Pixels, Stateful, WeakEntity};
 
 use super::*;
 use crate::app::{
@@ -13,7 +13,15 @@ use crate::app::{
     table_text_header_cell, TABLE_CHECK_COLUMN, TABLE_STATUS_COLUMN,
 };
 
-const VOLUME_ACTIONS_COLUMN: f32 = 92.;
+/// Two small icon buttons plus the cell padding.
+const VOLUME_ACTIONS_COLUMN: f32 = 76.;
+/// Created column in the list; a little wider than the detail tables' date
+/// column so the timestamp and the sort icon fit side by side.
+const LIST_DATE_COLUMN: f32 = 210.;
+/// Name width before the table's width is known.
+const DEFAULT_NAME_COLUMN: f32 = 320.;
+/// DataTable's trailing cell after the last column.
+const TRAILING_CELL: f32 = 12.;
 
 pub(crate) struct VolumeTables {
     main: Entity<TableState<VolumeTable>>,
@@ -69,8 +77,9 @@ impl VolumeTables {
             (0..VolumeTable::COLUMNS_COUNT)
                 .filter_map(|col_ix| table.col_width(col_ix))
                 .sum::<Pixels>()
-                + px(12.)
+                + px(TRAILING_CELL)
         };
+        let measured = self.main.clone();
         div()
             .rounded_lg()
             .border_1()
@@ -87,15 +96,38 @@ impl VolumeTables {
                     .flex()
                     .flex_col()
                     .child(
-                        div().flex_1().min_h_0().child(
-                            DataTable::new(&self.main)
-                                .bordered(false)
-                                .fixed_cols_border(false)
-                                .with_size(Size::Large)
-                                .header_row_height(px(40.))
-                                .scrollbar_visible(true, false)
-                                .accessibility_label(t!("volumes.title")),
-                        ),
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                DataTable::new(&self.main)
+                                    .bordered(false)
+                                    .fixed_cols_border(false)
+                                    .with_size(Size::Large)
+                                    .header_row_height(px(40.))
+                                    .scrollbar_visible(true, false)
+                                    .accessibility_label(t!("volumes.title")),
+                            )
+                            // DataTable columns have fixed widths; measure the
+                            // viewport so the name column takes what is left.
+                            .child(
+                                canvas(
+                                    move |bounds, _, cx| {
+                                        measured.update(cx, |table, cx| {
+                                            let width = bounds.size.width.round();
+                                            if table.delegate().available != width {
+                                                table.delegate_mut().available = width;
+                                                table.refresh(cx);
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            ),
                     )
                     .child(table_horizontal_scrollbar(
                         &horizontal_scroll,
@@ -129,6 +161,8 @@ struct VolumeTable {
     rows: Rc<Vec<VolumeSummary>>,
     sort: VolumeSort,
     no_volumes: bool,
+    /// Measured width of the table viewport; zero until the first paint.
+    available: Pixels,
 }
 
 impl VolumeTable {
@@ -140,7 +174,21 @@ impl VolumeTable {
             rows: Rc::new(Vec::new()),
             sort: VolumeSort::default(),
             no_volumes: true,
+            available: px(0.),
         }
+    }
+
+    /// The name column fills the width the other columns leave free.
+    fn name_width(&self) -> Pixels {
+        if self.available <= px(0.) {
+            return px(DEFAULT_NAME_COLUMN);
+        }
+        let others = TABLE_CHECK_COLUMN
+            + TABLE_STATUS_COLUMN
+            + LIST_DATE_COLUMN
+            + SIZE_COLUMN
+            + TRAILING_CELL;
+        (self.available - px(others)).max(px(NAME_COLUMN_MIN))
     }
 
     fn sort_column(&self, key: VolumeSortKey) -> ColumnSort {
@@ -175,11 +223,11 @@ impl TableDelegate for VolumeTable {
             0 => control("check", TABLE_CHECK_COLUMN),
             1 => control("usage", TABLE_STATUS_COLUMN),
             2 => Column::new("name", t!("volumes.column.name"))
-                .width(px(320.))
+                .width(self.name_width())
                 .min_width(px(NAME_COLUMN_MIN))
                 .sort(self.sort_column(VolumeSortKey::Name)),
             3 => Column::new("created", t!("volumes.column.created"))
-                .width(px(DATE_COLUMN))
+                .width(px(LIST_DATE_COLUMN))
                 .min_width(px(120.))
                 .sort(self.sort_column(VolumeSortKey::Created)),
             4 => Column::new("size", t!("volumes.column.size"))

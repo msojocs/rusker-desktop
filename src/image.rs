@@ -76,6 +76,7 @@ impl ImageFilter {
 pub enum ImageSortKey {
     Name,
     Tag,
+    Id,
     Created,
     #[default]
     Size,
@@ -118,6 +119,7 @@ impl ImageSort {
             let primary = match self.key {
                 ImageSortKey::Name => compare_text(&a.repository, &b.repository),
                 ImageSortKey::Tag => compare_text(&a.tag, &b.tag),
+                ImageSortKey::Id => a.id.cmp(&b.id),
                 ImageSortKey::Created => a.created.cmp(&b.created),
                 ImageSortKey::Size => a.size.cmp(&b.size),
             };
@@ -427,6 +429,12 @@ mod tests {
         let names: Vec<&str> = rows.iter().map(|row| row.repository.as_str()).collect();
         assert_eq!(names, ["a", "b", "c"]);
         assert!(sort.toggled(ImageSortKey::Name).descending);
+
+        let sort = ImageSort::default().toggled(ImageSortKey::Id);
+        assert!(!sort.descending);
+        sort.apply(&mut rows);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["sha256:aaa", "sha256:bbb", "sha256:ccc"]);
     }
 
     #[test]

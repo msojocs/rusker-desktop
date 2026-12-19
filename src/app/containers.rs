@@ -1,9 +1,164 @@
-use std::rc::Rc;
+use std::{cmp::Ordering, rc::Rc};
 
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::{AnyElement, WeakEntity};
 
 use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContainerSortKey {
+    Name,
+    Id,
+    Image,
+    Ports,
+    Cpu,
+    Memory,
+    Created,
+}
+
+/// Column order of the container list; `None` in the app keeps the engine's
+/// order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ContainerSort {
+    pub(super) key: ContainerSortKey,
+    pub(super) descending: bool,
+}
+
+/// Latest CPU percentage (if known) and memory bytes of a running container.
+pub(super) type ContainerUsage = (Option<f64>, u64);
+
+#[derive(Clone, Debug, PartialEq, PartialOrd)]
+enum SortValue {
+    Text(String),
+    Number(f64),
+}
+
+impl ContainerSort {
+    fn container_value(
+        self,
+        container: &ContainerSummary,
+        usage: &dyn Fn(&ContainerSummary) -> Option<ContainerUsage>,
+    ) -> Option<SortValue> {
+        let text = |value: &str| Some(SortValue::Text(value.to_lowercase()));
+        match self.key {
+            ContainerSortKey::Name => text(&container.name),
+            ContainerSortKey::Id => text(&container.id),
+            ContainerSortKey::Image => text(&container.image),
+            ContainerSortKey::Ports => container
+                .ports
+                .iter()
+                .filter_map(|port| port.public_port)
+                .min()
+                .map(|port| SortValue::Number(port.into())),
+            ContainerSortKey::Cpu => usage(container)
+                .and_then(|(cpu, _)| cpu)
+                .map(SortValue::Number),
+            ContainerSortKey::Memory => {
+                usage(container).map(|(_, memory)| SortValue::Number(memory as f64))
+            }
+            ContainerSortKey::Created => Some(SortValue::Number(container.created as f64)),
+        }
+    }
+
+    /// A Compose project sorts by what its row shows: the project name,
+    /// summed usage and the newest service. For columns the row leaves empty
+    /// it takes its first service's value once the services are sorted.
+    fn project_value(
+        self,
+        project: &str,
+        containers: &[ContainerSummary],
+        usage: &dyn Fn(&ContainerSummary) -> Option<ContainerUsage>,
+    ) -> Option<SortValue> {
+        let usages = || containers.iter().filter_map(usage);
+        match self.key {
+            ContainerSortKey::Name => Some(SortValue::Text(project.to_lowercase())),
+            ContainerSortKey::Cpu => usages()
+                .map(|(cpu, _)| cpu)
+                .reduce(|total, cpu| Some(total? + cpu?))
+                .flatten()
+                .map(SortValue::Number),
+            ContainerSortKey::Memory => usages()
+                .map(|(_, memory)| memory as f64)
+                .reduce(|total, memory| total + memory)
+                .map(SortValue::Number),
+            ContainerSortKey::Created => containers
+                .iter()
+                .map(|container| container.created)
+                .max()
+                .map(|created| SortValue::Number(created as f64)),
+            ContainerSortKey::Id | ContainerSortKey::Image | ContainerSortKey::Ports => containers
+                .first()
+                .and_then(|container| self.container_value(container, usage)),
+        }
+    }
+
+    /// Values sort in the chosen direction; rows without one (stopped
+    /// containers for CPU and memory, no published ports) stay last. Ties keep
+    /// the engine's order.
+    fn compare(self, a: &Option<SortValue>, b: &Option<SortValue>) -> Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let ordering = a.partial_cmp(b).unwrap_or(Ordering::Equal);
+                if self.descending {
+                    ordering.reverse()
+                } else {
+                    ordering
+                }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    }
+
+    /// Sorts top-level rows, and the services inside each Compose project.
+    pub(super) fn apply(
+        self,
+        items: &mut [ContainerListItem],
+        usage: &dyn Fn(&ContainerSummary) -> Option<ContainerUsage>,
+    ) {
+        for item in items.iter_mut() {
+            if let ContainerListItem::ComposeProject { containers, .. } = item {
+                containers.sort_by_cached_key(|container| {
+                    SortKey(self, self.container_value(container, usage))
+                });
+            }
+        }
+        items.sort_by_cached_key(|item| {
+            let value = match item {
+                ContainerListItem::Container(container) => self.container_value(container, usage),
+                ContainerListItem::ComposeProject {
+                    project,
+                    containers,
+                } => self.project_value(project, containers, usage),
+            };
+            SortKey(self, value)
+        });
+    }
+}
+
+/// Adapter so `sort_by_cached_key` can use [`ContainerSort::compare`].
+struct SortKey(ContainerSort, Option<SortValue>);
+
+impl PartialEq for SortKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SortKey {}
+
+impl PartialOrd for SortKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.compare(&self.1, &other.1)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum ContainerEmpty {
@@ -31,7 +186,6 @@ impl ContainerTables {
                 .row_selectable(false)
                 .col_selectable(false)
                 .col_movable(false)
-                .sortable(false)
         });
         let vertical_scroll_handle = main.read(cx).vertical_scroll_handle.clone();
         let actions = cx.new(|cx| {
@@ -51,6 +205,7 @@ impl ContainerTables {
         rows: Vec<ContainerListItem>,
         empty: ContainerEmpty,
         expanded: &HashSet<String>,
+        sort: Option<ContainerSort>,
         cx: &mut Context<RuskerApp>,
     ) -> Div {
         let rows = Rc::new(expand_container_rows(rows, expanded));
@@ -58,6 +213,7 @@ impl ContainerTables {
         self.main.update(cx, |table, _| {
             let delegate = table.delegate_mut();
             delegate.rows = rows.clone();
+            delegate.sort = sort;
             delegate.now = now;
             delegate.empty = empty;
         });
@@ -160,6 +316,7 @@ fn expand_container_rows(
 struct ContainerTable {
     weak: WeakEntity<RuskerApp>,
     rows: Rc<Vec<ContainerListItem>>,
+    sort: Option<ContainerSort>,
     now: i64,
     empty: ContainerEmpty,
 }
@@ -171,10 +328,37 @@ impl ContainerTable {
         Self {
             weak,
             rows: Rc::new(Vec::new()),
+            sort: None,
             now: 0,
             empty: ContainerEmpty::All {
                 offer_import: false,
             },
+        }
+    }
+
+    fn sort_key(col_ix: usize) -> Option<ContainerSortKey> {
+        Some(match col_ix {
+            3 => ContainerSortKey::Name,
+            4 => ContainerSortKey::Id,
+            5 => ContainerSortKey::Image,
+            6 => ContainerSortKey::Ports,
+            7 => ContainerSortKey::Cpu,
+            8 => ContainerSortKey::Memory,
+            9 => ContainerSortKey::Created,
+            _ => return None,
+        })
+    }
+
+    fn sort_column(&self, col_ix: usize) -> ColumnSort {
+        match self.sort {
+            Some(sort) if Self::sort_key(col_ix) == Some(sort.key) => {
+                if sort.descending {
+                    ColumnSort::Descending
+                } else {
+                    ColumnSort::Ascending
+                }
+            }
+            _ => ColumnSort::Default,
         }
     }
 
@@ -291,7 +475,7 @@ impl ContainerTable {
                         .and_then(|stats| stats.cpu_percent)
                         .map_or_else(
                             || "N/A".into(),
-                            |value| format_cpu_usage(value, app.snapshot.engine.cpus),
+                            |value| container_detail::format_cpu(Some(value)),
                         )
                 } else {
                     "—".into()
@@ -460,7 +644,7 @@ impl ContainerTable {
                 } else {
                     cpu_total.map_or_else(
                         || "N/A".into(),
-                        |total| format_cpu_usage(total, app.snapshot.engine.cpus),
+                        |total| container_detail::format_cpu(Some(total)),
                     )
                 };
                 div()
@@ -524,10 +708,10 @@ impl TableDelegate for ContainerTable {
                 .selectable(false)
                 .p_0()
         };
-        match col_ix {
-            0 => narrow("check", "", TABLE_CHECK_COLUMN),
-            1 => narrow("expand", "", CONTAINER_EXPAND_COLUMN),
-            2 => narrow("status", "", TABLE_STATUS_COLUMN),
+        let column = match col_ix {
+            0 => return narrow("check", "", TABLE_CHECK_COLUMN),
+            1 => return narrow("expand", "", CONTAINER_EXPAND_COLUMN),
+            2 => return narrow("status", "", TABLE_STATUS_COLUMN),
             3 => Column::new("name", t!("app.name"))
                 .width(px(CONTAINER_NAME_COLUMN))
                 .min_width(px(80.)),
@@ -550,7 +734,38 @@ impl TableDelegate for ContainerTable {
                 .width(px(CONTAINER_CREATED_COLUMN))
                 .min_width(px(72.)),
             _ => unreachable!(),
-        }
+        };
+        column.sort(self.sort_column(col_ix))
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(key) = Self::sort_key(col_ix) else {
+            return;
+        };
+        self.sort = match sort {
+            ColumnSort::Ascending => Some(ContainerSort {
+                key,
+                descending: false,
+            }),
+            ColumnSort::Descending => Some(ContainerSort {
+                key,
+                descending: true,
+            }),
+            // Leaving a column's sort returns to the engine's order.
+            ColumnSort::Default => None,
+        };
+        let sort = self.sort;
+        // The list re-sorts on the next render, with the latest stats.
+        _ = self.weak.update(cx, |this, cx| {
+            this.containers_sort = sort;
+            cx.notify();
+        });
     }
 
     fn render_th(
@@ -975,9 +1190,9 @@ fn state_dot(running: bool, paused: bool, cx: &App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::expand_container_rows;
+    use super::{expand_container_rows, ContainerSort, ContainerSortKey};
     use crate::app::{group_container_list, ContainerListItem};
-    use rusker_desktop::model::ContainerSummary;
+    use rusker_desktop::model::{ContainerSummary, PortMapping};
     use std::collections::HashSet;
 
     fn container(id: &str) -> ContainerSummary {
@@ -987,6 +1202,87 @@ mod tests {
             compose_project: Some("shop".into()),
             ..ContainerSummary::default()
         }
+    }
+
+    fn ids(items: &[ContainerListItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                ContainerListItem::Container(container) => container.id.clone(),
+                ContainerListItem::ComposeProject {
+                    project,
+                    containers,
+                } => format!(
+                    "{project}[{}]",
+                    containers
+                        .iter()
+                        .map(|container| container.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            })
+            .collect()
+    }
+
+    fn standalone(id: &str, created: i64, port: Option<u16>) -> ContainerSummary {
+        ContainerSummary {
+            id: id.into(),
+            name: id.into(),
+            created,
+            ports: port
+                .map(|public| PortMapping {
+                    public_port: Some(public),
+                    ..PortMapping::default()
+                })
+                .into_iter()
+                .collect(),
+            ..ContainerSummary::default()
+        }
+    }
+
+    #[test]
+    fn sorts_rows_and_compose_services() {
+        let mut web = container("web");
+        web.created = 5;
+        let mut database = container("database");
+        database.created = 3;
+        let list = group_container_list(vec![
+            standalone("a", 1, Some(8080)),
+            database,
+            web,
+            standalone("b", 4, None),
+        ]);
+        let no_usage = |_: &ContainerSummary| None;
+        let sort = |key, descending| ContainerSort { key, descending };
+
+        let mut items = list.clone();
+        sort(ContainerSortKey::Created, true).apply(&mut items, &no_usage);
+        assert_eq!(ids(&items), ["shop[web,database]", "b", "a"]);
+
+        let mut items = list.clone();
+        sort(ContainerSortKey::Name, false).apply(&mut items, &no_usage);
+        assert_eq!(ids(&items), ["a", "b", "shop[database,web]"]);
+
+        // Rows without a published port stay last in both directions.
+        for descending in [false, true] {
+            let mut items = list.clone();
+            sort(ContainerSortKey::Ports, descending).apply(&mut items, &no_usage);
+            assert_eq!(ids(&items)[0], "a");
+        }
+
+        // Only running containers have usage; the project sums its services.
+        let usage = |container: &ContainerSummary| match container.id.as_str() {
+            "a" => Some((Some(10.0), 100)),
+            "web" => Some((Some(4.0), 300)),
+            "database" => Some((Some(2.0), 50)),
+            _ => None,
+        };
+        let mut items = list.clone();
+        sort(ContainerSortKey::Memory, true).apply(&mut items, &usage);
+        assert_eq!(ids(&items), ["shop[web,database]", "a", "b"]);
+        let mut items = list;
+        sort(ContainerSortKey::Cpu, false).apply(&mut items, &usage);
+        assert_eq!(ids(&items), ["shop[database,web]", "a", "b"]);
     }
 
     #[test]
