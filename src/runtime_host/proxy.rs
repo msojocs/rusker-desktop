@@ -7,7 +7,7 @@
 use std::{io, process::Stdio, sync::Arc, time::Duration};
 
 use tokio::{
-    io::{AsyncWriteExt, ReadHalf},
+    io::{AsyncReadExt as _, AsyncWriteExt},
     net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
     sync::{Mutex, RwLock},
 };
@@ -159,16 +159,23 @@ fn create(first: bool) -> io::Result<NamedPipeServer> {
 }
 
 async fn relay(
-    pipe: NamedPipeServer,
+    mut pipe: NamedPipeServer,
     host: &Arc<WslHost>,
     lock: &RwLock<()>,
     transport: &Transport,
 ) -> io::Result<()> {
     let _span = crate::diagnostics::PerfSpan::new("docker_api.pipe_relay");
+    // Read the start of the first request to tell an event subscription
+    // apart; it is forwarded unchanged ahead of the rest of the pipe.
+    let mut first = vec![0; FIRST_READ];
+    let read = pipe.read(&mut first).await?;
+    first.truncate(read);
     let saver = host.resource_saver();
     // Counted for the whole connection so Resource Saver never stops an
     // engine that a client (pull, logs -f, attach…) is still talking to.
-    let _connection = saver.track_connection();
+    // An event subscription is only a listener: it must not keep an idle
+    // engine awake, and simply waits while the engine is paused.
+    let _connection = (!is_event_subscription(&first)).then(|| saver.track_connection());
     // Join lifecycle transitions without blocking on concurrent read-only
     // probes (`snapshot`, `read_daemon_config`, idle checks).
     wake(host, lock).await?;
@@ -177,7 +184,7 @@ async fn relay(
     let (pipe_read, mut pipe_write) = tokio::io::split(pipe);
 
     let downstream = tokio::io::copy(&mut stdout, &mut pipe_write);
-    let upstream = forward_until_eof(pipe_read, stdin);
+    let upstream = forward_until_eof(std::io::Cursor::new(first).chain(pipe_read), stdin);
     // The connection ends when the daemon side ends (or a write to the pipe
     // fails because the client went away). Client EOF only half-closes.
     tokio::select! {
@@ -186,6 +193,33 @@ async fn relay(
     }
     let _ = pipe_write.flush().await;
     Ok(())
+}
+
+/// Enough for a request line; one read never waits for more than the client
+/// already sent.
+const FIRST_READ: usize = 8 * 1024;
+
+/// Whether a connection opens with `GET /[vX.Y/]events`, Docker's event
+/// stream. Anything else (or a request line not yet complete) counts as a
+/// normal client.
+fn is_event_subscription(first: &[u8]) -> bool {
+    let Some(end) = first.windows(2).position(|pair| pair == b"\r\n") else {
+        return false;
+    };
+    let Ok(line) = std::str::from_utf8(&first[..end]) else {
+        return false;
+    };
+    let mut parts = line.split(' ');
+    let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let path = target.split('?').next().unwrap_or_default();
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let path = match path.split_once('/') {
+        Some((version, rest)) if version.starts_with('v') => rest,
+        _ => path,
+    };
+    path == "events"
 }
 
 /// Hold the original connection until the engine is ready. Do not retry or
@@ -233,7 +267,7 @@ async fn wake(host: &WslHost, lock: &RwLock<()>) -> io::Result<()> {
 }
 
 async fn forward_until_eof(
-    pipe_read: ReadHalf<NamedPipeServer>,
+    pipe_read: impl tokio::io::AsyncRead + Unpin,
     mut stdin: tokio::io::WriteHalf<Stream>,
 ) -> io::Result<()> {
     // Ok(0) is CloseWrite or disconnect. EOF half-closes only the helper's
@@ -251,6 +285,27 @@ mod transport_tests;
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn only_event_subscriptions_skip_resource_saver_tracking() {
+        for request in [
+            "GET /events HTTP/1.1\r\n",
+            "GET /v1.47/events HTTP/1.1\r\nHost: docker\r\n\r\n",
+            "GET /v1.47/events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D HTTP/1.1\r\n",
+        ] {
+            assert!(is_event_subscription(request.as_bytes()), "{request}");
+        }
+        for request in [
+            "",
+            "GET /v1.47/events",
+            "GET /v1.47/containers/json HTTP/1.1\r\n",
+            "POST /v1.47/events HTTP/1.1\r\n",
+            "GET /v1.47/containers/events/logs HTTP/1.1\r\n",
+            "GET /v1.47/eventsx HTTP/1.1\r\n",
+        ] {
+            assert!(!is_event_subscription(request.as_bytes()), "{request}");
+        }
+    }
 
     #[tokio::test]
     async fn wake_fast_path_does_not_block_on_read_locks_but_waits_for_writes() {

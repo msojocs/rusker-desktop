@@ -5,12 +5,13 @@ use bollard::{
     container::LogOutput,
     errors::Error as BollardError,
     models::{
-        ContainerCreateBody, ContainerSummary, DeviceRequest, HostConfig, ImageHistoryResponseItem,
-        ImageInspect, ImageSummary, Mount, MountType, PortBinding, Volume, VolumeCreateRequest,
+        ContainerCreateBody, ContainerSummary, DeviceRequest, EventMessage, HostConfig,
+        ImageHistoryResponseItem, ImageInspect, ImageSummary, Mount, MountType, PortBinding,
+        Volume, VolumeCreateRequest,
     },
     query_parameters::{
         CreateContainerOptionsBuilder, CreateImageOptionsBuilder, DataUsageOptionsBuilder,
-        DownloadFromContainerOptionsBuilder, ListContainersOptionsBuilder,
+        DownloadFromContainerOptionsBuilder, EventsOptions, ListContainersOptionsBuilder,
         ListImagesOptionsBuilder, ListVolumesOptions, LogsOptionsBuilder,
         RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder, RemoveVolumeOptionsBuilder,
         UploadToContainerOptionsBuilder,
@@ -66,6 +67,18 @@ const IMPORT_CHUNK: usize = 256 * 1024;
 /// Saver to observe zero clients after a short idle period.
 #[cfg(windows)]
 fn pooled_named_pipe(path: &str) -> Result<Docker, EngineError> {
+    named_pipe_client(path, true, bollard::API_DEFAULT_VERSION)
+}
+
+/// `pooled: false` opens a fresh pipe connection per request and never
+/// reuses it, so a long-lived stream is always the first request on its pipe
+/// (the managed engine's proxy classifies connections by that request).
+#[cfg(windows)]
+fn named_pipe_client(
+    path: &str,
+    pooled: bool,
+    version: &bollard::ClientVersion,
+) -> Result<Docker, EngineError> {
     use hyper_named_pipe::NamedPipeConnector;
     use hyper_util::{client::legacy::Client, rt::TokioExecutor, rt::TokioTimer};
 
@@ -74,7 +87,7 @@ fn pooled_named_pipe(path: &str) -> Result<Docker, EngineError> {
         .http1_title_case_headers(true)
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(5))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(if pooled { 4 } else { 0 })
         // Mutations must not be automatically replayed if a pooled connection
         // closes during a lifecycle transition.
         .retry_canceled_requests(false);
@@ -92,7 +105,7 @@ fn pooled_named_pipe(path: &str) -> Result<Docker, EngineError> {
         },
         Some(format!("net.pipe://{host}")),
         DATA_TIMEOUT.as_secs(),
-        bollard::API_DEFAULT_VERSION,
+        version,
     )
     .map_err(|error| EngineError::Connect(error.to_string()))
 }
@@ -101,6 +114,75 @@ fn pooled_named_pipe(path: &str) -> Result<Docker, EngineError> {
 pub struct DockerEngine {
     pub(super) client: Docker,
     pub(super) managed_wsl: bool,
+}
+
+/// The named pipe the engine is reached through: the managed engine's pipe
+/// without `DOCKER_HOST`, or an `npipe://` `DOCKER_HOST`.
+#[cfg(windows)]
+fn engine_pipe() -> Option<String> {
+    match std::env::var_os("DOCKER_HOST") {
+        None => Some(crate::runtime_host::MANAGED_PIPE.to_string()),
+        Some(host) => host
+            .into_string()
+            .ok()
+            .filter(|host| host.starts_with("npipe://")),
+    }
+}
+
+/// Object types whose events can change the snapshot.
+const SNAPSHOT_EVENT_TYPES: [&str; 3] = ["container", "image", "volume"];
+
+/// Event actions that add, remove or change a listed container, image or
+/// volume. Activity inside a container (exec, attach, resize, top, copy…)
+/// leaves the lists unchanged. Volume `create`/`destroy` share the
+/// container names.
+const SNAPSHOT_EVENT_ACTIONS: [&str; 20] = [
+    // Containers
+    "create",
+    "start",
+    "restart",
+    "stop",
+    "die",
+    "kill",
+    "pause",
+    "unpause",
+    "destroy",
+    "rename",
+    "update",
+    "health_status",
+    // `docker commit` creates an image from a container.
+    "commit",
+    // Images
+    "pull",
+    "delete",
+    "tag",
+    "untag",
+    "import",
+    "load",
+    // Containers, images and volumes
+    "prune",
+];
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+/// Whether an event (already filtered by the engine) should refresh the
+/// snapshot. Containers the app starts for volume work carry the helper
+/// label and are not listed, so their lifecycle is ignored.
+fn changes_snapshot(event: &EventMessage) -> bool {
+    let helper = event
+        .actor
+        .as_ref()
+        .and_then(|actor| actor.attributes.as_ref())
+        .is_some_and(|attributes| attributes.contains_key(HELPER_LABEL));
+    if helper {
+        return false;
+    }
+    // Health events read "health_status: healthy".
+    let action = event.action.as_deref().unwrap_or_default();
+    let action = action.split(':').next().unwrap_or_default().trim();
+    SNAPSHOT_EVENT_ACTIONS.contains(&action)
 }
 
 impl DockerEngine {
@@ -112,16 +194,10 @@ impl DockerEngine {
         let managed_wsl = false;
 
         #[cfg(windows)]
-        let client = if managed_wsl {
-            pooled_named_pipe(crate::runtime_host::MANAGED_PIPE)?
-        } else if let Some(path) = std::env::var_os("DOCKER_HOST")
-            .and_then(|host| host.into_string().ok())
-            .filter(|host| host.starts_with("npipe://"))
-        {
-            pooled_named_pipe(&path)?
-        } else {
-            Docker::connect_with_local_defaults()
-                .map_err(|error| EngineError::Connect(error.to_string()))?
+        let client = match engine_pipe() {
+            Some(path) => pooled_named_pipe(&path)?,
+            None => Docker::connect_with_local_defaults()
+                .map_err(|error| EngineError::Connect(error.to_string()))?,
         };
         #[cfg(not(windows))]
         let client = Docker::connect_with_local_defaults()
@@ -155,6 +231,51 @@ impl DockerEngine {
             client,
             managed_wsl,
         })
+    }
+
+    /// Streams engine events that change the snapshot (containers, images,
+    /// volumes) and signals each on `changed`. Exec, attach, resize and the
+    /// app's own helper containers are left out. Returns when the engine
+    /// closes the stream or `changed` has no receiver.
+    pub async fn watch_events(
+        &self,
+        changed: tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> Result<(), EngineError> {
+        // A dedicated, unpooled connection: the subscription is the first
+        // request on its pipe, so the managed engine's Resource Saver does
+        // not count it as an active client.
+        #[cfg(windows)]
+        let client = match engine_pipe() {
+            Some(path) => named_pipe_client(&path, false, &self.client.client_version())?,
+            None => self.client.clone(),
+        };
+        #[cfg(not(windows))]
+        let client = self.client.clone();
+
+        let filters = HashMap::from([
+            ("type".to_string(), strings(&SNAPSHOT_EVENT_TYPES)),
+            ("event".to_string(), strings(&SNAPSHOT_EVENT_ACTIONS)),
+        ]);
+        let events = client.events(Some(EventsOptions {
+            filters: Some(filters),
+            ..EventsOptions::default()
+        }));
+        pin_mut!(events);
+        loop {
+            let event = tokio::select! {
+                () = changed.closed() => return Ok(()),
+                event = events.next() => event,
+            };
+            let Some(event) = event else {
+                return Ok(());
+            };
+            let event = event.map_err(|error| {
+                EngineError::from_bollard(t!("engine.action.watch_events"), error)
+            })?;
+            if changes_snapshot(&event) && changed.send(()).is_err() {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn sample_container_stats(&self) -> Result<super::ContainerStatsBatch, EngineError> {

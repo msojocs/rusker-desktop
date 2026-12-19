@@ -67,6 +67,7 @@ mod container_proxy;
 mod containers;
 mod desktop_import;
 mod docker_context;
+mod engine_events;
 mod images;
 mod navigation;
 mod notifications;
@@ -384,6 +385,8 @@ pub struct RuskerApp {
     refresh_revision: Revision,
     logs_revision: Revision,
     _refresh_task: Option<Task<()>>,
+    /// Engine event subscription that refreshes the lists on outside changes.
+    engine_events: engine_events::EngineEvents,
     _action_task: Option<Task<()>>,
     _logs_task: Option<Task<()>>,
     _runtime_task: Option<Task<()>>,
@@ -604,6 +607,7 @@ impl RuskerApp {
             refresh_revision: Revision::default(),
             logs_revision: Revision::default(),
             _refresh_task: None,
+            engine_events: engine_events::EngineEvents::default(),
             _action_task: None,
             _logs_task: None,
             _runtime_task: None,
@@ -1065,11 +1069,13 @@ impl RuskerApp {
                 this.loading = false;
                 match result {
                     Ok(snapshot) => {
+                        let reconnected = !this.connected;
                         this.connected = true;
                         this.apply_snapshot(snapshot, cx);
                         this.after_volume_snapshot(cx);
                         this.sync_container_tools(cx);
                         this.maybe_prompt_docker_context(cx);
+                        this.ensure_engine_events(reconnected, cx);
                     }
                     Err(error) => {
                         this.connected = false;
@@ -2183,14 +2189,6 @@ impl RuskerApp {
                 cx,
             ))
             .child(div().flex_1())
-            .child(
-                list_action_button("refresh-containers", cx.theme().primary, cx)
-                    .small()
-                    .icon(IconName::RotateCw)
-                    .tooltip(t!("app.refresh"))
-                    .disabled(self.loading || busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            )
             .when(cfg!(windows), |this| {
                 this.child(
                     button("open-desktop-import")

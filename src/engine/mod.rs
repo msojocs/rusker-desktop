@@ -358,6 +358,15 @@ impl EngineService {
         })
     }
 
+    /// Long-lived subscription to snapshot-changing engine events; see
+    /// [`docker::DockerEngine::watch_events`]. Abort the handle to stop it.
+    pub fn watch_events(
+        &self,
+        changed: tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> JoinHandle<Result<(), EngineError>> {
+        self.spawn_engine(move |engine| async move { engine.watch_events(changed).await })
+    }
+
     pub fn volume_sizes(&self) -> JoinHandle<Result<HashMap<String, u64>, EngineError>> {
         self.spawn_engine(|engine| async move { engine.volume_sizes().await })
     }

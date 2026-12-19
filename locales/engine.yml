@@ -539,3 +539,6 @@ engine.desktop.bind_path_unavailable:
 engine.desktop.bind_check:
   en: "Check the bind path in the Rusker environment"
   zh-CN: "检查 Rusker 环境中的 bind 路径"
+engine.action.watch_events:
+  en: "Watch engine events"
+  zh-CN: "监听 Engine 事件"
