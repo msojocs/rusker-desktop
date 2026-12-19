@@ -382,6 +382,8 @@ pub struct RuskerApp {
     docker_context_prompted: bool,
     tray: Option<TrayMenu>,
     _tray_task: Option<Task<()>>,
+    /// Shows the window when a second launch hands off to this instance.
+    _activation_task: Option<Task<()>>,
     refresh_revision: Revision,
     logs_revision: Revision,
     _refresh_task: Option<Task<()>>,
@@ -604,6 +606,7 @@ impl RuskerApp {
             docker_context_prompted: false,
             tray,
             _tray_task: None,
+            _activation_task: None,
             refresh_revision: Revision::default(),
             logs_revision: Revision::default(),
             _refresh_task: None,
@@ -663,6 +666,26 @@ impl RuskerApp {
         self.settings_ui.apply_placeholders(window, cx);
         self.container_proxy.apply_placeholders(window, cx);
         self.apply_run_placeholders(window, cx);
+    }
+
+    /// Brings the window back (also from the tray) each time another launch
+    /// finds this instance running; see [`rusker_desktop::single_instance`].
+    pub fn listen_for_activation(
+        &mut self,
+        mut requests: tokio::sync::mpsc::UnboundedReceiver<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._activation_task = Some(cx.spawn_in(window, async move |_, cx| {
+            while requests.recv().await.is_some() {
+                if cx
+                    .update(|window, _| show_window_from_tray(window))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn start_tray_polling(&mut self, window: &mut Window, cx: &mut Context<Self>) {

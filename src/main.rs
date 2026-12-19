@@ -76,6 +76,13 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
+    // A second launch shows the running window and exits.
+    let activation = match rusker_desktop::single_instance::acquire() {
+        rusker_desktop::single_instance::Instance::Primary(requests) => {
+            std::cell::Cell::new(Some(requests))
+        }
+        rusker_desktop::single_instance::Instance::Secondary => return,
+    };
     let (settings_store, settings, load_error) = match SettingsStore::discover() {
         Ok(store) => match store.load() {
             Ok(settings) => (Some(store), settings, None),
@@ -138,6 +145,9 @@ fn main() {
                     );
                     app.startup_runtime_host(cx);
                     app.start_tray_polling(window, cx);
+                    if let Some(requests) = activation.take() {
+                        app.listen_for_activation(requests, window, cx);
+                    }
                     app
                 })
             })
