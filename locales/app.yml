@@ -167,9 +167,6 @@ app.notice.moving_disk:
 app.error.move_disk_failed:
   en: "Failed to move the disk image. Settings were not saved: %{error}"
   zh-CN: "移动磁盘镜像失败，设置未保存：%{error}"
-app.notice.settings_saved:
-  en: "Settings saved"
-  zh-CN: "设置已保存"
 app.notice.settings_saved_external:
   en: "Settings saved. The current Engine is not managed by Rusker (not Windows, or DOCKER_HOST is set). Export the Engine JSON and apply it on that Engine."
   zh-CN: "设置已保存。当前 Engine 不由 Rusker 管理（非 Windows 或设置了 DOCKER_HOST），请导出 Engine JSON 并在该 Engine 上应用"
@@ -488,6 +485,9 @@ app.refresh_inspect:
 app.copy_logs:
   en: "Copy logs"
   zh-CN: "复制日志"
+app.copy:
+  en: "Copy"
+  zh-CN: "复制"
 app.refresh_logs:
   en: "Refresh logs"
   zh-CN: "刷新日志"
@@ -548,6 +548,12 @@ app.runtime.wsl_endpoint:
 app.runtime.repair:
   en: "Repair environment"
   zh-CN: "修复环境"
+app.runtime.starting:
+  en: "Starting…"
+  zh-CN: "正在启动…"
+app.runtime.stopping:
+  en: "Stopping…"
+  zh-CN: "正在停止…"
 app.runtime.install:
   en: "Install environment"
   zh-CN: "安装环境"

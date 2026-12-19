@@ -151,7 +151,7 @@ impl Default for PageMotion {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RuntimeOperation {
     Install,
     Start,
@@ -374,8 +374,10 @@ pub struct RuskerApp {
     runtime_host: Option<RuntimeHostService>,
     runtime_snapshot: RuntimeHostSnapshot,
     runtime_busy: Option<String>,
-    runtime_error: Option<String>,
-    runtime_notice: Option<String>,
+    /// The install / start / stop in progress; its button shows the progress.
+    runtime_operation: Option<RuntimeOperation>,
+    /// The WSL2 environment status is being read (refresh button spins).
+    runtime_reading: bool,
     /// Docker CLI's current context, as last read (None: not read yet).
     docker_context: Option<Result<CliContext, String>>,
     /// The switch-context prompt was already considered this session.
@@ -440,15 +442,13 @@ impl RuskerApp {
             Some(runtime) => (Some(EngineService::with_runtime(runtime.clone())), None),
             None => (
                 None,
-                runtime_init_error
-                    .clone()
-                    .map(|detail| EngineError::Runtime(detail).to_string()),
+                runtime_init_error.map(|detail| EngineError::Runtime(detail).to_string()),
             ),
         };
         if let Some(error) = error {
             cx.defer_in(window, move |this, _, cx| this.notify_error(error, cx));
         }
-        let (runtime_host, runtime_error) = match &shared_runtime {
+        let runtime_host = match &shared_runtime {
             Some(runtime) => match RuntimeHostService::with_runtime(runtime.clone()) {
                 Ok(host) => {
                     host.set_engine_proxy(&settings.docker_proxy);
@@ -457,11 +457,16 @@ impl RuskerApp {
                     host.set_host_networking(settings.network.host_networking);
                     host.set_resource_saver(&settings.resource_saver);
                     host.set_data_location(disk_location_setting(&settings));
-                    (Some(host), None)
+                    Some(host)
                 }
-                Err(error) => (None, Some(error.to_string())),
+                Err(error) => {
+                    let error = error.to_string();
+                    cx.defer_in(window, move |this, _, cx| this.notify_error(error, cx));
+                    None
+                }
             },
-            None => (None, runtime_init_error),
+            // The shared runtime's failure was reported just above.
+            None => None,
         };
         let saver_watch_task = runtime_host.as_ref().map(|host| {
             let mut status_rx = host.subscribe_status();
@@ -600,8 +605,8 @@ impl RuskerApp {
             runtime_host,
             runtime_snapshot: RuntimeHostSnapshot::default(),
             runtime_busy: None,
-            runtime_error,
-            runtime_notice: None,
+            runtime_operation: None,
+            runtime_reading: false,
             docker_context: None,
             docker_context_prompted: false,
             tray,
@@ -859,14 +864,15 @@ impl RuskerApp {
             return;
         };
         self.runtime_busy = Some(t!("app.busy.preparing_wsl").into());
+        self.runtime_operation = Some(RuntimeOperation::Start);
         self.engine_transition = Some(EngineTransition::Starting);
-        self.runtime_error = None;
         cx.notify();
         let handle = host.startup(self.settings.wsl.integrations.clone());
         self._runtime_task = Some(cx.spawn(async move |this, cx| {
             let result = await_runtime_host(handle).await;
             _ = this.update(cx, |this, cx| {
                 this.runtime_busy = None;
+                this.runtime_operation = None;
                 this.engine_transition = None;
                 match result {
                     Ok(snapshot) => {
@@ -876,7 +882,7 @@ impl RuskerApp {
                             this.refresh(cx);
                         }
                     }
-                    Err(error) => this.runtime_error = Some(error.to_string()),
+                    Err(error) => this.notify_error(error.to_string(), cx),
                 }
                 cx.notify();
             });
@@ -891,13 +897,14 @@ impl RuskerApp {
             return;
         };
         self.runtime_busy = Some(t!("app.busy.reading_wsl").into());
-        self.runtime_error = None;
+        self.runtime_reading = true;
         cx.notify();
         let handle = host.snapshot(self.settings.wsl.integrations.clone());
         self._runtime_task = Some(cx.spawn(async move |this, cx| {
             let result = await_runtime_host(handle).await;
             _ = this.update(cx, |this, cx| {
                 this.runtime_busy = None;
+                this.runtime_reading = false;
                 match result {
                     Ok(snapshot) => {
                         // E.g. the engine just left Resource Saver mode.
@@ -907,7 +914,7 @@ impl RuskerApp {
                             this.refresh(cx);
                         }
                     }
-                    Err(error) => this.runtime_error = Some(error.to_string()),
+                    Err(error) => this.notify_error(error.to_string(), cx),
                 }
                 cx.notify();
             });
@@ -987,7 +994,8 @@ impl RuskerApp {
                 }
                 EngineRecovery::Failed(message) => {
                     self.connected = false;
-                    self.runtime_error = Some(message.clone());
+                    // Reported once, when recovery turns to failed.
+                    self.notify_error(message.clone(), cx);
                 }
                 EngineRecovery::Idle => {}
             }
@@ -999,7 +1007,6 @@ impl RuskerApp {
         if generation != self.recovery_generation && self.runtime_busy.is_none() {
             self.recovery_generation = generation;
             self.connected = false;
-            self.runtime_error = None;
             self.refresh_runtime_host(cx);
         }
     }
@@ -1009,17 +1016,15 @@ impl RuskerApp {
             return;
         }
         let Some(host) = self.runtime_host.clone() else {
-            self.runtime_error = Some(t!("app.error.runtime_unavailable").into());
-            cx.notify();
+            self.notify_error(t!("app.error.runtime_unavailable"), cx);
             return;
         };
         self.runtime_busy = Some(operation.busy_label());
+        self.runtime_operation = Some(operation);
         self.engine_transition = Some(match operation {
             RuntimeOperation::Install | RuntimeOperation::Start => EngineTransition::Starting,
             RuntimeOperation::Stop => EngineTransition::Stopping,
         });
-        self.runtime_error = None;
-        self.runtime_notice = None;
         cx.notify();
         let integrations = self.settings.wsl.integrations.clone();
         let handle = match operation {
@@ -1031,12 +1036,13 @@ impl RuskerApp {
             let result = await_runtime_host(handle).await;
             _ = this.update(cx, |this, cx| {
                 this.runtime_busy = None;
+                this.runtime_operation = None;
                 this.engine_transition = None;
                 match result {
                     Ok(snapshot) => {
                         let ready = snapshot.engine_ready;
                         this.runtime_snapshot = snapshot;
-                        this.runtime_notice = Some(operation.done_label());
+                        this.notify_success(operation.done_label(), cx);
                         if matches!(
                             operation,
                             RuntimeOperation::Install | RuntimeOperation::Start
@@ -1048,7 +1054,7 @@ impl RuskerApp {
                             this.connected = false;
                         }
                     }
-                    Err(error) => this.runtime_error = Some(error.to_string()),
+                    Err(error) => this.notify_error(error.to_string(), cx),
                 }
                 cx.notify();
             });

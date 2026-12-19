@@ -159,6 +159,16 @@ impl RuskerApp {
         }
     }
 
+    /// An update step failed: the dialog shows it in place; otherwise (the
+    /// settings page) it is a notification.
+    fn update_failed(&mut self, message: String, cx: &mut Context<Self>) {
+        if !self.updates.dialog_open {
+            self.notify_error(t!("updates.failed", error = message.clone()), cx);
+        }
+        self.updates.error = Some(message);
+        cx.notify();
+    }
+
     /// `startup` checks are quiet: failures are ignored and a found update
     /// only shows the app-bar button instead of opening the dialog.
     fn check_for_updates(&mut self, startup: bool, cx: &mut Context<Self>) {
@@ -173,8 +183,7 @@ impl RuskerApp {
             Ok(client) => client,
             Err(error) => {
                 if !startup {
-                    self.updates.error = Some(error);
-                    cx.notify();
+                    self.update_failed(error, cx);
                 }
                 return;
             }
@@ -218,16 +227,17 @@ impl RuskerApp {
                             this.updates.available = None;
                             this.updates.downloaded = None;
                             this.updates.checked = true;
+                            this.notify_success(t!("updates.up_to_date"), cx);
                         }
                     }
                     Ok(Err(error)) => {
                         if !startup {
-                            this.updates.error = Some(error.to_string());
+                            this.update_failed(error.to_string(), cx);
                         }
                     }
                     Err(error) => {
                         if !startup {
-                            this.updates.error = Some(error.to_string());
+                            this.update_failed(error.to_string(), cx);
                         }
                     }
                 }
@@ -278,8 +288,7 @@ impl RuskerApp {
         let (runtime, service) = match self.updates.client() {
             Ok(client) => client,
             Err(error) => {
-                self.updates.error = Some(error);
-                cx.notify();
+                self.update_failed(error, cx);
                 return;
             }
         };
@@ -327,13 +336,7 @@ impl RuskerApp {
                     Err(error) => Some(error.to_string()),
                 };
                 if let Some(message) = error {
-                    if in_background {
-                        this.notify_error(
-                            t!("updates.failed", error = message.clone()).into_owned(),
-                            cx,
-                        );
-                    }
-                    this.updates.error = Some(message);
+                    this.update_failed(message, cx);
                 }
                 cx.notify();
             });
@@ -364,8 +367,7 @@ impl RuskerApp {
             return;
         };
         if self.desktop_import_running() {
-            self.updates.error = Some(t!("updates.install_blocked").into_owned());
-            cx.notify();
+            self.update_failed(t!("updates.install_blocked").into_owned(), cx);
             return;
         }
         self.updates.error = None;
@@ -374,8 +376,7 @@ impl RuskerApp {
         let path = match downloaded.take_for_launch() {
             Ok(path) => path,
             Err(error) => {
-                self.updates.error = Some(error.to_string());
-                cx.notify();
+                self.update_failed(error.to_string(), cx);
                 return;
             }
         };
@@ -383,8 +384,7 @@ impl RuskerApp {
             // The installer was moved out of its directory and is no longer
             // tracked; a fresh download is the safe way to retry.
             self.updates.downloaded = None;
-            self.updates.error = Some(error.to_string());
-            cx.notify();
+            self.update_failed(error.to_string(), cx);
             return;
         }
         self.updates.installing = true;
@@ -771,9 +771,6 @@ impl RuskerApp {
             .when(!supported, |this| {
                 this.child(muted(t!("updates.unsupported"), cx))
             })
-            .when(state.checked && state.available.is_none(), |this| {
-                this.child(muted(t!("updates.up_to_date"), cx))
-            })
             .when_some(state.available.as_ref(), |this, update| {
                 let downloading = state.downloading();
                 let downloaded_path = state.downloaded.as_ref().map(|d| d.path.clone());
@@ -826,9 +823,6 @@ impl RuskerApp {
                 .when(state.downloaded.is_some(), |this| {
                     this.child(muted(t!("updates.downloaded"), cx))
                 })
-            })
-            .when_some(state.error.as_ref(), |this, error| {
-                this.child(muted(t!("updates.failed", error = error), cx))
             })
     }
 }

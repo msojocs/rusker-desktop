@@ -122,10 +122,10 @@ pub(super) struct SettingsUiState {
     pub(super) draft: AppSettings,
     pub(super) store: Option<SettingsStore>,
     pub(super) warning: Option<String>,
+    /// Progress of a running "Apply", shown while it runs.
     pub(super) notice: Option<String>,
     /// "Apply" is still running its background pipeline.
     pub(super) applying: bool,
-    pub(super) error: Option<String>,
     scroll: ScrollHandle,
     nav_target: Option<usize>,
     /// Smooth scroll toward a section picked in the section nav.
@@ -241,7 +241,6 @@ impl SettingsUiState {
             warning,
             notice: None,
             applying: false,
-            error: None,
             scroll: ScrollHandle::new(),
             nav_target: None,
             scroll_motion: None,
@@ -352,7 +351,6 @@ impl RuskerApp {
             integrations.remove(&distribution);
         }
         self.settings_ui.notice = None;
-        self.settings_ui.error = None;
         cx.notify();
     }
 
@@ -449,7 +447,6 @@ impl RuskerApp {
             _ = this.update(cx, |this, cx| {
                 this.settings_ui.draft.vm.disk_image_location = path.display().to_string();
                 this.settings_ui.notice = None;
-                this.settings_ui.error = None;
                 cx.notify();
             });
         })
@@ -493,7 +490,6 @@ impl RuskerApp {
         }
         apply_theme(saved.theme, cx);
         self.apply_language(saved.language, window, cx);
-        self.settings_ui.error = None;
         self.settings_ui.notice = None;
         cx.notify();
     }
@@ -503,8 +499,7 @@ impl RuskerApp {
     /// sequential async flow so steps cannot race or pass stale state.
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
         if self.desktop_import_running() {
-            self.settings_ui.error = Some(t!("app.error.settings_importing").into());
-            cx.notify();
+            self.notify_error(t!("app.error.settings_importing"), cx);
             return;
         }
         if self.settings_ui.applying {
@@ -520,15 +515,12 @@ impl RuskerApp {
             }) {
             Ok(candidate) => candidate,
             Err(error) => {
-                self.settings_ui.error = Some(error);
-                self.settings_ui.notice = None;
-                cx.notify();
+                self.notify_error(error, cx);
                 return;
             }
         };
         let Some(store) = self.settings_ui.store.clone() else {
-            self.settings_ui.error = Some(t!("app.error.config_dir_settings").into());
-            cx.notify();
+            self.notify_error(t!("app.error.config_dir_settings"), cx);
             return;
         };
 
@@ -544,7 +536,6 @@ impl RuskerApp {
 
         if !plan.needs_runtime() {
             self.settings_ui.applying = true;
-            self.settings_ui.error = None;
             cx.notify();
             let to_save = candidate.clone();
             self._runtime_task = Some(cx.spawn(async move |this, cx| {
@@ -557,13 +548,9 @@ impl RuskerApp {
                     match save_outcome {
                         Ok(()) => {
                             this.apply_saved_settings_in_memory(candidate, None);
-                            this.settings_ui.notice =
-                                Some(t!("app.notice.settings_saved_external").into());
+                            this.notify_success(t!("app.notice.settings_saved_external"), cx);
                         }
-                        Err(error) => {
-                            this.settings_ui.error = Some(error);
-                            this.settings_ui.notice = None;
-                        }
+                        Err(error) => this.notify_error(error, cx),
                     }
                     cx.notify();
                 });
@@ -572,19 +559,15 @@ impl RuskerApp {
         }
 
         let Some(host) = self.runtime_host.clone() else {
-            self.settings_ui.error = Some(t!("app.error.runtime_unavailable_settings").into());
-            cx.notify();
+            self.notify_error(t!("app.error.runtime_unavailable_settings"), cx);
             return;
         };
         if self.runtime_busy.is_some() {
-            self.settings_ui.error = Some(t!("app.error.runtime_busy").into());
-            cx.notify();
+            self.notify_error(t!("app.error.runtime_busy"), cx);
             return;
         }
 
         self.settings_ui.applying = true;
-        self.runtime_error = None;
-        self.settings_ui.error = None;
         cx.notify();
 
         self._runtime_task = Some(cx.spawn(async move |this, cx| {
@@ -635,8 +618,7 @@ impl RuskerApp {
                             this.runtime_busy = None;
                             this.settings_ui.applying = false;
                             this.settings_ui.notice = None;
-                            this.settings_ui.error =
-                                Some(t!("app.error.apply_wsl_failed", error = error).into());
+                            this.notify_error(t!("app.error.apply_wsl_failed", error = error), cx);
                             cx.notify();
                         });
                         return;
@@ -685,8 +667,10 @@ impl RuskerApp {
                                 this.runtime_busy = None;
                                 this.settings_ui.applying = false;
                                 this.settings_ui.notice = None;
-                                this.settings_ui.error =
-                                    Some(t!("app.error.move_disk_failed", error = error).into());
+                                this.notify_error(
+                                    t!("app.error.move_disk_failed", error = error),
+                                    cx,
+                                );
                                 cx.notify();
                                 saved
                             })
@@ -717,8 +701,8 @@ impl RuskerApp {
                         if !plan.apply_engine_config {
                             this.runtime_busy = None;
                             this.settings_ui.applying = false;
-                            this.settings_ui.notice =
-                                Some(t!("app.notice.settings_saved_external").into());
+                            this.settings_ui.notice = None;
+                            this.notify_success(t!("app.notice.settings_saved_external"), cx);
                             if disk_restarted_ready {
                                 this.refresh(cx);
                             }
@@ -734,8 +718,8 @@ impl RuskerApp {
                     Err(error) => {
                         this.runtime_busy = None;
                         this.settings_ui.applying = false;
-                        this.settings_ui.error = Some(error);
                         this.settings_ui.notice = None;
+                        this.notify_error(error, cx);
                         if disk_restarted_ready {
                             this.refresh(cx);
                         }
@@ -763,15 +747,16 @@ impl RuskerApp {
                     Ok((outcome, snapshot)) => {
                         let ready = snapshot.engine_ready;
                         this.runtime_snapshot = snapshot;
-                        this.settings_ui.notice = Some(
+                        this.settings_ui.notice = None;
+                        this.notify_success(
                             match outcome {
                                 ProxyApplyOutcome::Restarted => {
                                     t!("app.notice.applied_restarted")
                                 }
                                 ProxyApplyOutcome::Unchanged => t!("app.notice.applied_unchanged"),
                                 ProxyApplyOutcome::Deferred => t!("app.notice.applied_deferred"),
-                            }
-                            .into(),
+                            },
+                            cx,
                         );
                         if (outcome == ProxyApplyOutcome::Restarted || disk_restarted_ready)
                             && ready
@@ -785,8 +770,7 @@ impl RuskerApp {
                     }
                     Err(error) => {
                         this.settings_ui.notice = None;
-                        this.settings_ui.error =
-                            Some(t!("app.error.apply_engine_failed", error = error).into());
+                        this.notify_error(t!("app.error.apply_engine_failed", error = error), cx);
                         if disk_restarted_ready {
                             this.refresh(cx);
                         }
@@ -798,7 +782,7 @@ impl RuskerApp {
     }
 
     /// Updates in-memory state and live runtime parameters after settings have
-    /// been saved on a background thread.
+    /// been saved on a background thread. The caller reports the outcome.
     fn apply_saved_settings_in_memory(&mut self, candidate: AppSettings, warning: Option<String>) {
         if let Some(host) = &self.runtime_host {
             host.set_resource_saver(&candidate.resource_saver);
@@ -808,21 +792,16 @@ impl RuskerApp {
         self.settings = candidate.clone();
         self.settings_ui.draft = candidate;
         self.settings_ui.warning = warning;
-        self.settings_ui.error = None;
-        self.settings_ui.notice = Some(t!("app.notice.settings_saved").into());
     }
 
     fn export_proxy_settings(&mut self, cx: &mut Context<Self>) {
         let proxy = self.proxy_draft(cx);
         if let Err(error) = proxy.validate() {
-            self.settings_ui.error = Some(error);
-            self.settings_ui.notice = None;
-            cx.notify();
+            self.notify_error(error, cx);
             return;
         }
         let Some(store) = self.settings_ui.store.clone() else {
-            self.settings_ui.error = Some(t!("app.error.config_dir_proxy").into());
-            cx.notify();
+            self.notify_error(t!("app.error.config_dir_proxy"), cx);
             return;
         };
 
@@ -833,20 +812,14 @@ impl RuskerApp {
                 .await;
             _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(path) => {
-                        this.settings_ui.error = None;
-                        this.settings_ui.notice = Some(
-                            t!(
-                                "app.notice.proxy_exported",
-                                path = path.display().to_string()
-                            )
-                            .into(),
-                        );
-                    }
-                    Err(error) => {
-                        this.settings_ui.error = Some(error.to_string());
-                        this.settings_ui.notice = None;
-                    }
+                    Ok(path) => this.notify_success(
+                        t!(
+                            "app.notice.proxy_exported",
+                            path = path.display().to_string()
+                        ),
+                        cx,
+                    ),
+                    Err(error) => this.notify_error(error.to_string(), cx),
                 }
                 cx.notify();
             });
@@ -906,6 +879,7 @@ impl RuskerApp {
             t!("app.runtime.stopped")
         };
         let busy = self.runtime_busy.is_some() || self.desktop_import_running();
+        let operation = self.runtime_operation;
         let gpu_detail = if snapshot.gpu.detail.is_empty() {
             t!("app.runtime.detecting_gpu")
         } else {
@@ -931,16 +905,23 @@ impl RuskerApp {
                 cx,
             ))
             .child(detail_row("NVIDIA GPU", gpu_detail, cx))
-            .when_some(self.runtime_busy.clone(), |this, label| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(self.loading_ring(px(16.), None))
-                        .child(muted(label, cx)),
-                )
-            })
+            // Install / start / stop / refresh show their progress on their
+            // button; other runtime work (moving the disk…) has none.
+            .when_some(
+                self.runtime_busy
+                    .clone()
+                    .filter(|_| self.runtime_operation.is_none() && !self.runtime_reading),
+                |this, label| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.loading_ring(px(16.), None))
+                            .child(muted(label, cx)),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -955,40 +936,21 @@ impl RuskerApp {
                             } else {
                                 t!("app.runtime.install")
                             })
-                            .disabled(busy)
+                            .loading(operation == Some(RuntimeOperation::Install))
+                            .disabled(busy && operation != Some(RuntimeOperation::Install))
                             .pointer(!busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_runtime_operation(RuntimeOperation::Install, cx);
                             })),
                     )
-                    .child(
-                        button("start-runtime")
-                            .outline()
-                            .icon(IconName::Play)
-                            .label(t!("app.start"))
-                            .disabled(busy || !snapshot.installed || snapshot.engine_ready)
-                            .pointer(!(busy || !snapshot.installed || snapshot.engine_ready))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_runtime_operation(RuntimeOperation::Start, cx);
-                            })),
-                    )
-                    .child(
-                        button("stop-runtime")
-                            .outline()
-                            .icon(IconName::Square)
-                            .label(t!("app.stop"))
-                            .disabled(busy || !snapshot.running)
-                            .pointer(!(busy || !snapshot.running))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_runtime_operation(RuntimeOperation::Stop, cx);
-                            })),
-                    )
+                    .child(self.runtime_toggle_button(busy, cx))
                     .child(
                         button("refresh-runtime")
                             .ghost()
                             .icon(IconName::RefreshCw)
                             .label(t!("app.refresh_status"))
-                            .disabled(busy)
+                            .loading(self.runtime_reading)
+                            .disabled(busy && !self.runtime_reading)
                             .pointer(!busy)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_runtime_host(cx);
@@ -1003,12 +965,44 @@ impl RuskerApp {
                         .child(warning),
                 )
             })
-            .when_some(self.runtime_error.clone(), |this, error| {
-                this.child(div().text_sm().text_color(cx.theme().danger).child(error))
-            })
-            .when_some(self.runtime_notice.clone(), |this, notice| {
-                this.child(div().text_sm().text_color(cx.theme().success).child(notice))
-            })
+    }
+
+    /// Start while the Engine is stopped, stop while it runs; while either
+    /// is in progress the same button shows it.
+    fn runtime_toggle_button(&self, busy: bool, cx: &mut Context<Self>) -> Button {
+        let snapshot = &self.runtime_snapshot;
+        let operation = match self.runtime_operation {
+            Some(RuntimeOperation::Start) => RuntimeOperation::Start,
+            Some(RuntimeOperation::Stop) => RuntimeOperation::Stop,
+            // Install starts the Engine; a repair of a running one stops it
+            // first, so it is shown as neither.
+            _ if snapshot.engine_ready || self.resource_saver_active() => RuntimeOperation::Stop,
+            _ => RuntimeOperation::Start,
+        };
+        let in_progress = self.runtime_operation == Some(operation);
+        let (id, icon, label) = match (operation, in_progress) {
+            (RuntimeOperation::Stop, true) => {
+                ("stop-runtime", IconName::Square, t!("app.runtime.stopping"))
+            }
+            (RuntimeOperation::Stop, false) => ("stop-runtime", IconName::Square, t!("app.stop")),
+            (_, true) => ("start-runtime", IconName::Play, t!("app.runtime.starting")),
+            (_, false) => ("start-runtime", IconName::Play, t!("app.start")),
+        };
+        let enabled = !busy
+            && match operation {
+                RuntimeOperation::Stop => snapshot.running,
+                _ => snapshot.installed,
+            };
+        button(id)
+            .outline()
+            .icon(icon)
+            .label(label)
+            .loading(in_progress)
+            .disabled(!enabled && !in_progress)
+            .pointer(enabled)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run_runtime_operation(operation, cx);
+            }))
     }
 
     /// Docker Desktop's "Docker engine" page: edit `daemon.json` directly.
@@ -1400,9 +1394,8 @@ impl RuskerApp {
     fn render_settings_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dirty = self.settings_dirty(cx);
         let applying = self.settings_ui.applying;
-        let (message, color) = if let Some(error) = self.settings_ui.error.clone() {
-            (error, cx.theme().danger)
-        } else if applying {
+        // Live status only; results of apply / export are notifications.
+        let (message, color) = if applying {
             (
                 self.settings_ui
                     .notice
@@ -1412,8 +1405,6 @@ impl RuskerApp {
             )
         } else if dirty {
             (t!("app.unsaved_changes").to_string(), cx.theme().warning)
-        } else if let Some(notice) = self.settings_ui.notice.clone() {
-            (notice, cx.theme().success)
         } else {
             (
                 t!("app.no_unsaved_changes").to_string(),
@@ -1853,7 +1844,6 @@ impl RuskerApp {
                                 _ = weak.update(cx, |this, cx| {
                                     *field(&mut this.settings_ui.draft) = option;
                                     this.settings_ui.notice = None;
-                                    this.settings_ui.error = None;
                                     cx.notify();
                                 });
                             }),
@@ -1947,7 +1937,6 @@ impl RuskerApp {
                             .on_change(cx.listener(|this, enabled, _, cx| {
                                 this.settings_ui.draft.network.host_networking = *enabled;
                                 this.settings_ui.notice = None;
-                                this.settings_ui.error = None;
                                 cx.notify();
                             })),
                     ),
