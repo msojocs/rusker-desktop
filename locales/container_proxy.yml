@@ -90,8 +90,8 @@ container_proxy.column.rate:
   en: "Speed"
   zh-CN: "速度"
 container_proxy.column.state:
-  en: "Status"
-  zh-CN: "状态"
+  en: "Time / Status"
+  zh-CN: "时间/状态"
 container_proxy.column.name:
   en: "Name"
   zh-CN: "名称"

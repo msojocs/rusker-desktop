@@ -7,6 +7,9 @@
 //! restarting the Engine or containers.
 
 use std::{
+    borrow::Cow,
+    cell::Cell,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -26,9 +29,9 @@ use gpui_kit::{
     base::{Disableable as _, StyledExt as _},
     div,
     prelude::FluentBuilder as _,
-    px, AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, WeakEntity, Window,
+    px, AnyElement, App, AppContext as _, Context, Div, DragMoveEvent, Empty, Entity,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
 };
 use rusker_desktop::{
     format::format_bytes,
@@ -50,7 +53,6 @@ use crate::ui::{
     button, confirmation_footer, muted, outlined_panel, page_bar, page_title, stat_card,
 };
 
-const POLL: Duration = Duration::from_secs(1);
 /// With closed connections hidden, a connection stays listed as closed
 /// this many seconds before it disappears.
 const CLOSED_LINGER: i64 = 3;
@@ -80,6 +82,14 @@ pub(super) struct ContainerProxyState {
     connections: ProxyConnections,
     /// Closed connections are listed under the open ones.
     show_closed: bool,
+    /// Connection table widths set by dragging the header column borders
+    /// (`ConnColumn` order); `None`: the column's default flexible width.
+    conn_widths: [Option<f32>; CONN_COLUMN_COUNT],
+    /// Rendered widths of the connection header cells, the starting point
+    /// of a resize.
+    conn_measured: Rc<Cell<[f32; CONN_COLUMN_COUNT]>>,
+    /// Column resize in progress: (column, sign, pointer x, width at press).
+    conn_resize: Option<(usize, f32, f32, f32)>,
     _poll_task: Option<Task<()>>,
     /// Serializes settings writes: (latest queued, latest written).
     save_order: Arc<Mutex<(u64, u64)>>,
@@ -117,6 +127,9 @@ impl ContainerProxyState {
             tab: ProxyTab::default(),
             connections: ProxyConnections::default(),
             show_closed: true,
+            conn_widths: [None; CONN_COLUMN_COUNT],
+            conn_measured: Rc::default(),
+            conn_resize: None,
             _poll_task: None,
             save_order: Arc::default(),
             dialog_error: None,
@@ -170,18 +183,27 @@ fn any_or(text: &str) -> String {
     }
 }
 
-/// `1h 02m`, `3m 12s`, `5s`.
+/// `00:05`, `03:12`, `01:02:00` (hours only from the first hour on).
 fn format_duration(seconds: i64) -> String {
     let seconds = seconds.max(0);
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    if hours == 0 {
+        format!("{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
     }
 }
 
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
+}
+
+/// Time to the next whole second of the clock (plus a small margin), so
+/// running times, counted in whole seconds, advance by one at each refresh
+/// instead of drifting and now and then skipping or repeating a second.
+fn until_next_second() -> Duration {
+    let nanos = OffsetDateTime::now_utc().nanosecond() as u64;
+    Duration::from_nanos(1_000_000_000 - nanos) + Duration::from_millis(20)
 }
 
 /// Outline button with a dropdown of choices; `pick` runs on the app.
@@ -304,46 +326,88 @@ impl Column {
         }
     }
 
-    fn cell(self) -> Div {
+    /// The column's box, without clipping its content.
+    fn frame(self) -> Div {
         div()
             .flex_basis(px(self.basis))
             .flex_grow(self.grow)
             .flex_shrink(self.shrink)
             .min_w(px(self.min))
-            .truncate()
+    }
+
+    fn cell(self) -> Div {
+        self.frame().truncate()
     }
 }
 
+/// Connection table columns, in order (indexes `CONN_COLUMNS`).
+#[derive(Clone, Copy)]
+enum ConnColumn {
+    Container,
+    Target,
+    Rule,
+    Action,
+    Sent,
+    Received,
+    Rate,
+    State,
+}
+
+const CONN_COLUMN_COUNT: usize = 8;
+
 // Connection table columns. The target is the widest text and takes the
 // spare width; it also gives up less than the other text columns when the
-// window is narrow (shrink is weighted by basis × factor).
-const CONN_CONTAINER: Column = Column {
-    basis: 150.,
-    min: 100.,
-    grow: 0.,
-    shrink: 1.,
-};
-const CONN_TARGET: Column = Column {
-    basis: 260.,
-    min: 160.,
-    grow: 1.,
-    shrink: 0.5,
-};
-const CONN_RULE: Column = Column {
-    basis: 100.,
-    min: 60.,
-    grow: 0.,
-    shrink: 1.,
-};
-const CONN_ACTION: Column = Column {
-    basis: 190.,
-    min: 120.,
-    grow: 0.,
-    shrink: 1.,
-};
-const CONN_BYTES: Column = Column::fixed(72.);
-const CONN_RATE: Column = Column::fixed(110.);
-const CONN_STATE: Column = Column::fixed(80.);
+// window is narrow (shrink is weighted by basis × factor). A column the user
+// resized keeps that width.
+const CONN_COLUMNS: [Column; CONN_COLUMN_COUNT] = [
+    // Container
+    Column {
+        basis: 160.,
+        min: 100.,
+        grow: 0.,
+        shrink: 1.,
+    },
+    // Target
+    Column {
+        basis: 260.,
+        min: 160.,
+        grow: 1.,
+        shrink: 0.5,
+    },
+    // Rule
+    Column {
+        basis: 100.,
+        min: 60.,
+        grow: 0.,
+        shrink: 1.,
+    },
+    // Action
+    Column {
+        basis: 190.,
+        min: 120.,
+        grow: 0.,
+        shrink: 1.,
+    },
+    // Sent, received
+    Column::fixed(72.),
+    Column::fixed(72.),
+    // Rate
+    Column::fixed(110.),
+    // Time / status
+    Column::fixed(80.),
+];
+const CONN_MIN_WIDTH: f32 = 48.;
+const CONN_MAX_WIDTH: f32 = 640.;
+
+/// Drag payload of a connection table column border.
+#[derive(Clone)]
+struct ResizeConnColumn;
+
+impl Render for ResizeConnColumn {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
 
 /// A text cell that shows its full text on hover when truncated.
 fn hover_cell(cell: Div, id: (&'static str, usize), text: String) -> impl IntoElement {
@@ -351,6 +415,19 @@ fn hover_cell(cell: Div, id: (&'static str, usize), text: String) -> impl IntoEl
         .child(text.clone())
         .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
 }
+
+impl ContainerProxyState {
+    /// A connection table cell: the width the user dragged the column to,
+    /// or the column's default flexible width.
+    fn conn_cell(&self, column: ConnColumn) -> Div {
+        let index = column as usize;
+        match self.conn_widths[index] {
+            Some(width) => Column::fixed(width).cell(),
+            None => CONN_COLUMNS[index].cell(),
+        }
+    }
+}
+
 // Rule table column widths.
 const COL_CONTAINER: f32 = 150.;
 const COL_ACTION: f32 = 190.;
@@ -369,7 +446,7 @@ impl RuskerApp {
             self.container_proxy.connections = host.transparent_proxy_connections();
         }
         self.container_proxy._poll_task = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(POLL).await;
+            cx.background_executor().timer(until_next_second()).await;
             let visible = this
                 .update(cx, |this, cx| {
                     if this.page != Page::ContainerProxy {
@@ -383,8 +460,18 @@ impl RuskerApp {
                             && lingering(&this.container_proxy.connections, now())
                                 .next()
                                 .is_some();
-                        if latest != this.container_proxy.connections || expiring {
-                            this.container_proxy.connections = latest;
+                        let changed = latest != this.container_proxy.connections;
+                        this.container_proxy.connections = latest;
+                        // Open connections show a running time: redraw every
+                        // second even when nothing else changed.
+                        let ticking = this.container_proxy.tab == ProxyTab::Connections
+                            && this
+                                .container_proxy
+                                .connections
+                                .active
+                                .iter()
+                                .any(|c| c.connected && c.error.is_none());
+                        if changed || expiring || ticking {
                             cx.notify();
                         }
                     }
@@ -1035,43 +1122,7 @@ impl RuskerApp {
         let send_rate: u64 = connections.active.iter().map(|c| c.send_rate).sum();
         let receive_rate: u64 = connections.active.iter().map(|c| c.receive_rate).sum();
 
-        let header = header_cells(
-            vec![
-                (
-                    t!("container_proxy.column.container").into_owned(),
-                    CONN_CONTAINER.cell(),
-                ),
-                (
-                    t!("container_proxy.column.target").into_owned(),
-                    CONN_TARGET.cell(),
-                ),
-                (
-                    t!("container_proxy.column.rule").into_owned(),
-                    CONN_RULE.cell(),
-                ),
-                (
-                    t!("container_proxy.column.action").into_owned(),
-                    CONN_ACTION.cell(),
-                ),
-                (
-                    t!("container_proxy.column.sent").into_owned(),
-                    CONN_BYTES.cell(),
-                ),
-                (
-                    t!("container_proxy.column.received").into_owned(),
-                    CONN_BYTES.cell(),
-                ),
-                (
-                    t!("container_proxy.column.rate").into_owned(),
-                    CONN_RATE.cell(),
-                ),
-                (
-                    t!("container_proxy.column.state").into_owned(),
-                    CONN_STATE.cell(),
-                ),
-            ],
-            cx,
-        );
+        let header = self.render_connection_header(cx);
         let list: AnyElement =
             if rows.is_empty() {
                 div()
@@ -1183,6 +1234,112 @@ impl RuskerApp {
             )
     }
 
+    /// Header of the connection table. The border on the right of each
+    /// column drags its width (double-click: default width); the target
+    /// column takes the spare width, so its border resizes the rule column
+    /// next to it instead.
+    fn render_connection_header(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.container_proxy;
+        let border = cx.theme().border;
+        let column = |label: Cow<'static, str>, column: ConnColumn| {
+            // (resized column, direction): dragging the target's border
+            // right widens the target, so it narrows the rule column.
+            let (index, sign) = match column {
+                ConnColumn::Target => (ConnColumn::Rule as usize, -1.),
+                column => (column as usize, 1.),
+            };
+            let measured = state.conn_measured.clone();
+            let handle = div()
+                .id(("proxy-conn-resize", column as usize))
+                .absolute()
+                .top_0()
+                .bottom_0()
+                // Centered in the 12px gap between cells.
+                .right(px(-8.))
+                .w(px(4.))
+                .rounded_sm()
+                .cursor_col_resize()
+                .hover(move |this| this.bg(border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        let state = &mut this.container_proxy;
+                        if event.click_count == 2 {
+                            state.conn_widths[index] = None;
+                            state.conn_resize = None;
+                            cx.notify();
+                        } else {
+                            let x: f32 = event.position.x.into();
+                            state.conn_resize = Some((index, sign, x, measured.get()[index]));
+                        }
+                    }),
+                )
+                .on_drag(ResizeConnColumn, |drag, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| drag.clone())
+                })
+                .on_drag_move(cx.listener(
+                    |this, event: &DragMoveEvent<ResizeConnColumn>, _, cx| {
+                        let state = &mut this.container_proxy;
+                        let Some((index, sign, x, width)) = state.conn_resize else {
+                            return;
+                        };
+                        let now: f32 = event.event.position.x.into();
+                        let next = (width + sign * (now - x)).clamp(CONN_MIN_WIDTH, CONN_MAX_WIDTH);
+                        if state.conn_widths[index] != Some(next) {
+                            state.conn_widths[index] = Some(next);
+                            cx.notify();
+                        }
+                    },
+                ));
+            // The handle reaches into the gap: no clipping on the cell itself.
+            let index = column as usize;
+            match state.conn_widths[index] {
+                Some(width) => Column::fixed(width).frame(),
+                None => CONN_COLUMNS[index].frame(),
+            }
+            .relative()
+            .child(div().truncate().child(label.into_owned()))
+            .child(handle)
+        };
+        let measured = state.conn_measured.clone();
+        table_row(cx)
+            .min_h(px(36.))
+            .text_xs()
+            .font_medium()
+            .text_color(cx.theme().muted_foreground)
+            .child(column(
+                t!("container_proxy.column.container"),
+                ConnColumn::Container,
+            ))
+            .child(column(
+                t!("container_proxy.column.target"),
+                ConnColumn::Target,
+            ))
+            .child(column(t!("container_proxy.column.rule"), ConnColumn::Rule))
+            .child(column(
+                t!("container_proxy.column.action"),
+                ConnColumn::Action,
+            ))
+            .child(column(t!("container_proxy.column.sent"), ConnColumn::Sent))
+            .child(column(
+                t!("container_proxy.column.received"),
+                ConnColumn::Received,
+            ))
+            .child(column(t!("container_proxy.column.rate"), ConnColumn::Rate))
+            .child(column(
+                t!("container_proxy.column.state"),
+                ConnColumn::State,
+            ))
+            .on_children_prepainted(move |bounds, _, _| {
+                let mut widths = measured.get();
+                for (width, bounds) in widths.iter_mut().zip(bounds) {
+                    *width = bounds.size.width.into();
+                }
+                measured.set(widths);
+            })
+    }
+
     fn render_connection_row(
         &self,
         row: usize,
@@ -1223,36 +1380,35 @@ impl RuskerApp {
                 format_bytes(connection.receive_rate)
             )
         };
+        let state_cell = |column| self.container_proxy.conn_cell(column);
         table_row(cx)
             .when(closed, |this| this.opacity(0.6))
             .child(hover_cell(
-                CONN_CONTAINER.cell().text_color(container_color),
+                state_cell(ConnColumn::Container).text_color(container_color),
                 ("proxy-conn-container", row),
                 container,
             ))
             .child(hover_cell(
-                CONN_TARGET.cell().font_medium(),
+                state_cell(ConnColumn::Target).font_medium(),
                 ("proxy-conn-target", row),
                 format!("{}:{}", connection.host, connection.port),
             ))
-            .child(CONN_RULE.cell().child(connection.rule_label.clone()))
+            .child(state_cell(ConnColumn::Rule).child(connection.rule_label.clone()))
             .child(hover_cell(
-                CONN_ACTION.cell().text_color(action_color),
+                state_cell(ConnColumn::Action).text_color(action_color),
                 ("proxy-conn-action", row),
                 connection.action_label.clone(),
             ))
-            .child(CONN_BYTES.cell().child(format_bytes(connection.sent)))
-            .child(CONN_BYTES.cell().child(format_bytes(connection.received)))
+            .child(state_cell(ConnColumn::Sent).child(format_bytes(connection.sent)))
+            .child(state_cell(ConnColumn::Received).child(format_bytes(connection.received)))
             .child(
-                CONN_RATE
-                    .cell()
+                state_cell(ConnColumn::Rate)
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(rate),
             )
             .child(
-                CONN_STATE
-                    .cell()
+                state_cell(ConnColumn::State)
                     // Row position: connection IDs restart with the helper.
                     .id(("proxy-conn-state", row))
                     .text_color(state_color)
@@ -1595,9 +1751,10 @@ mod tests {
 
     #[test]
     fn durations_are_compact() {
-        assert_eq!(format_duration(-3), "0s");
-        assert_eq!(format_duration(59), "59s");
-        assert_eq!(format_duration(192), "3m 12s");
-        assert_eq!(format_duration(3720), "1h 02m");
+        assert_eq!(format_duration(-3), "00:00");
+        assert_eq!(format_duration(59), "00:59");
+        assert_eq!(format_duration(192), "03:12");
+        assert_eq!(format_duration(3720), "01:02:00");
+        assert_eq!(format_duration(360_000), "100:00:00");
     }
 }
