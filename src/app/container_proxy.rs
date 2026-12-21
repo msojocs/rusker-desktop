@@ -19,6 +19,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Input, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
+    scroll::ScrollableElement as _,
     switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
@@ -1228,7 +1229,7 @@ impl RuskerApp {
                             .id("proxy-connections")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .child(list),
                     ),
             )
@@ -1596,7 +1597,7 @@ impl RuskerApp {
                             .id("proxy-rules")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .children(rows)
                             .child(default_row),
                     ),
@@ -1728,7 +1729,7 @@ impl RuskerApp {
                             .id("proxy-servers")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .child(list),
                     ),
             )
