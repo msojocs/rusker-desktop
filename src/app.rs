@@ -341,6 +341,9 @@ pub struct RuskerApp {
     logs_loading: bool,
     logs_error: Option<String>,
     search_input: Entity<InputState>,
+    /// Name filter of the desktop import list; separate from the container
+    /// list search so the two pages do not filter each other.
+    desktop_import_search: Entity<InputState>,
     pull_input: Entity<InputState>,
     create_image_input: Entity<InputState>,
     create_name_input: Entity<InputState>,
@@ -407,6 +410,7 @@ impl RuskerApp {
         mut settings_warning: Option<String>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx));
+        let desktop_import_search = cx.new(|cx| InputState::new(window, cx));
         let pull_input = cx.new(|cx| InputState::new(window, cx));
         let create_image_input = cx.new(|cx| InputState::new(window, cx));
         let create_name_input = cx.new(|cx| InputState::new(window, cx));
@@ -421,6 +425,12 @@ impl RuskerApp {
                 cx.notify();
             }
         });
+        let import_search_subscription =
+            cx.subscribe_in(&desktop_import_search, window, |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let weak = cx.weak_entity();
         let appearance_subscription = window.observe_window_appearance(move |_, app_cx| {
             let follow_system = weak
@@ -578,6 +588,7 @@ impl RuskerApp {
             logs_loading: false,
             logs_error: None,
             search_input,
+            desktop_import_search,
             pull_input,
             create_image_input,
             create_name_input,
@@ -621,7 +632,12 @@ impl RuskerApp {
             _runtime_task: None,
             _quit_task: None,
             _subscriptions: {
-                subscriptions.extend([subscription, appearance_subscription, quit_subscription]);
+                subscriptions.extend([
+                    subscription,
+                    import_search_subscription,
+                    appearance_subscription,
+                    quit_subscription,
+                ]);
                 subscriptions
             },
         };
@@ -653,6 +669,10 @@ impl RuskerApp {
     fn apply_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (input, placeholder) in [
             (&self.search_input, t!("app.placeholder.search")),
+            (
+                &self.desktop_import_search,
+                t!("desktop_import.search_placeholder"),
+            ),
             (&self.pull_input, t!("app.placeholder.pull_image")),
             (&self.create_image_input, t!("app.placeholder.create_image")),
             (&self.create_name_input, t!("app.placeholder.create_name")),

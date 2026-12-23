@@ -14,7 +14,9 @@ use gpui_kit::{
         breadcrumb::{Breadcrumb, BreadcrumbItem},
         button::{ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
+        input::Input,
         popover::Popover,
+        scroll::ScrollableElement as _,
         ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
     },
     div,
@@ -63,7 +65,40 @@ fn desktop_import_groups(containers: &[DesktopContainer]) -> Vec<DesktopImportGr
             });
         }
     }
+    // Compose projects first, then standalone containers; each part by name.
+    let name = |group: &DesktopImportGroup| {
+        group
+            .project
+            .clone()
+            .unwrap_or_else(|| containers[group.members[0]].name.clone())
+            .to_lowercase()
+    };
+    groups.sort_by_cached_key(|group| (group.project.is_none(), name(group)));
     groups
+}
+
+/// Case-insensitive name filter. A Compose project is shown whole when the
+/// project or any member matches, since it is selected as a unit.
+fn desktop_group_matches(
+    group: &DesktopImportGroup,
+    containers: &[DesktopContainer],
+    query: &str,
+) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    group
+        .project
+        .as_ref()
+        .is_some_and(|project| project.to_lowercase().contains(&query))
+        || group.members.iter().any(|&index| {
+            containers[index]
+                .name
+                .trim_start_matches('/')
+                .to_lowercase()
+                .contains(&query)
+        })
 }
 
 fn desktop_group_importable(group: &DesktopImportGroup, blocked: &[bool]) -> bool {
@@ -249,7 +284,7 @@ impl RuskerApp {
                     .id("desktop-import-page")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px_6()
                     .pb_6()
                     .child(self.render_desktop_import(cx)),
@@ -809,7 +844,11 @@ impl RuskerApp {
         let unavailable = self.desktop_import_unavailable();
         let selected = self.selected_desktop_containers();
         let import_blocked = unavailable.is_some() || selected.is_empty();
-        let groups = desktop_import_groups(&state.containers);
+        let query = self.desktop_import_search.read(cx).value().to_string();
+        let groups: Vec<DesktopImportGroup> = desktop_import_groups(&state.containers)
+            .into_iter()
+            .filter(|group| desktop_group_matches(group, &state.containers, &query))
+            .collect();
         let blocked: Vec<bool> = state
             .containers
             .iter()
@@ -866,6 +905,14 @@ impl RuskerApp {
             })
             .when(!state.containers.is_empty(), |this| {
                 this.child(div().flex().flex_col().gap_3()
+                    .child(div().w(px(320.)).child(
+                        Input::new(&self.desktop_import_search)
+                            .prefix(Icon::new(IconName::Search).small())
+                            .cleanable(true),
+                    ))
+                    .when(groups.is_empty(), |this| {
+                        this.child(muted(t!("desktop_import.no_match", query = query.trim()), cx))
+                    })
                     .child(gpui_kit::base::Checkbox::new("check-all-desktop-containers")
                         .state(selection_state)
                         .disabled(selection_disabled)
@@ -1118,27 +1165,55 @@ mod tests {
         ];
         let groups = desktop_import_groups(&containers);
         assert_eq!(groups.len(), 3);
+        // Compose projects sort first (by name), standalone containers last.
         assert_eq!(
             groups[0],
+            DesktopImportGroup {
+                project: Some("other".into()),
+                members: vec![3]
+            }
+        );
+        assert_eq!(
+            groups[1],
             DesktopImportGroup {
                 project: Some("shop".into()),
                 members: vec![0, 2]
             }
         );
         assert_eq!(
-            groups[1],
+            groups[2],
             DesktopImportGroup {
                 project: None,
                 members: vec![1]
             }
         );
-        assert_eq!(
-            groups[2],
-            DesktopImportGroup {
-                project: Some("other".into()),
-                members: vec![3]
-            }
-        );
+    }
+
+    #[test]
+    fn name_filter_matches_project_or_member_case_insensitively() {
+        let mut containers = vec![
+            container("a", Some("Shop")),
+            container("b", Some("Shop")),
+            container("c", None),
+        ];
+        containers[0].name = "shop-web-1".into();
+        containers[1].name = "shop-db-1".into();
+        containers[2].name = "/Redis".into();
+        let groups = desktop_import_groups(&containers);
+        let matching = |query: &str| -> Vec<usize> {
+            groups
+                .iter()
+                .enumerate()
+                .filter(|(_, group)| desktop_group_matches(group, &containers, query))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        assert_eq!(matching(""), [0, 1]);
+        assert_eq!(matching("  "), [0, 1]);
+        assert_eq!(matching("SHOP"), [0]);
+        assert_eq!(matching("db"), [0]);
+        assert_eq!(matching("redis"), [1]);
+        assert_eq!(matching("nothing"), Vec::<usize>::new());
     }
 
     #[test]

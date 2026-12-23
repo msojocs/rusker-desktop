@@ -155,6 +155,12 @@ desktop_import.action.import_selected:
 desktop_import.select_all:
   en: "Select all importable containers"
   zh-CN: "全选可导入容器"
+desktop_import.search_placeholder:
+  en: "Filter by Compose project or container name"
+  zh-CN: "按 Compose 项目或容器名称过滤"
+desktop_import.no_match:
+  en: "No containers match \"%{query}\"."
+  zh-CN: "没有匹配“%{query}”的容器。"
 desktop_import.empty:
   en: "No containers in %{source}."
   zh-CN: "%{source} 中没有容器。"
