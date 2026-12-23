@@ -161,6 +161,27 @@ desktop_import.search_placeholder:
 desktop_import.no_match:
   en: "No containers match \"%{query}\"."
   zh-CN: "没有匹配“%{query}”的容器。"
+desktop_import.list.summary:
+  en: "Showing %{shown} of %{total}"
+  zh-CN: "显示 %{shown} / %{total} 项"
+desktop_import.list.selected:
+  en: "%{count} containers selected"
+  zh-CN: "已选择 %{count} 个容器"
+desktop_import.list.not_scanned_title:
+  en: "Not scanned yet"
+  zh-CN: "尚未扫描"
+desktop_import.list.not_scanned:
+  en: "Click Scan to read the containers in %{source}."
+  zh-CN: "点击“扫描”读取 %{source} 中的容器。"
+desktop_import.list.rescan_hint:
+  en: "Create or stop containers in the source, then scan again."
+  zh-CN: "在来源中创建或停止容器后，可重新扫描。"
+desktop_import.list.no_match_hint:
+  en: "Try another name, or clear the filter."
+  zh-CN: "换个名称试试，或清空过滤条件。"
+desktop_import.group.members:
+  en: "%{count} containers"
+  zh-CN: "%{count} 个容器"
 desktop_import.empty:
   en: "No containers in %{source}."
   zh-CN: "%{source} 中没有容器。"

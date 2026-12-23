@@ -31,7 +31,7 @@ use rusker_desktop::engine::{
 use super::{
     await_engine, callout, CalloutKind, ContainerPage, Page, PointerCursor as _, RuskerApp,
 };
-use crate::ui::{button, confirmation_footer, muted};
+use crate::ui::{button, confirmation_footer, empty_state, muted, outlined_panel};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DesktopImportGroup {
@@ -279,16 +279,7 @@ impl RuskerApp {
                             .child(muted(t!("desktop_import.page.subtitle"), cx)),
                     ),
             )
-            .child(
-                div()
-                    .id("desktop-import-page")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_6()
-                    .pb_6()
-                    .child(self.render_desktop_import(cx)),
-            )
+            .child(self.render_desktop_import(cx))
     }
 
     fn select_desktop_source(&mut self, source: DesktopImportSource, cx: &mut Context<Self>) {
@@ -838,14 +829,121 @@ impl RuskerApp {
             ))
     }
 
+    /// Below the header: a fixed source toolbar, the container list panel
+    /// (its own header with select-all and the filter, then a scrolling body)
+    /// and a fixed footer with the import action.
     pub(super) fn render_desktop_import(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.desktop_import;
         let scan_blocked = self.engine.is_none() || self.desktop_import_conflict();
         let unavailable = self.desktop_import_unavailable();
+        let busy = state.running || state.scanning;
+        let toolbar = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(muted(t!("desktop_import.source_label"), cx))
+                    .children(
+                        [
+                            DesktopImportSource::DockerDesktop,
+                            DesktopImportSource::RancherDesktop,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, source)| {
+                            let selected = source == state.source;
+                            button(("desktop-import-source", index))
+                                .when(selected, |this| this.primary())
+                                .when(!selected, |this| this.outline())
+                                .label(source.label())
+                                .disabled(self.desktop_import_conflict())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_desktop_source(source, cx)
+                                }))
+                        }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("scan-desktop-containers")
+                            .outline()
+                            .icon(IconName::RefreshCw)
+                            .loading(state.scanning)
+                            .label(if state.scanning {
+                                t!(
+                                    "desktop_import.progress.reading",
+                                    source = state.source.label()
+                                )
+                                .into_owned()
+                            } else {
+                                t!("desktop_import.action.scan", source = state.source.label())
+                                    .into_owned()
+                            })
+                            .disabled(scan_blocked)
+                            .pointer(!scan_blocked)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.scan_desktop_containers(window, cx)
+                            })),
+                    ),
+            )
+            .child(muted(desktop_source_hint(state.source), cx))
+            // While scanning or importing, the button and the progress dialog
+            // already say so; the generic "busy" reason would only repeat it.
+            .when_some(unavailable.clone().filter(|_| !busy), |this, reason| {
+                this.child(div().text_sm().text_color(cx.theme().warning).child(reason))
+            });
+
+        let body = if state.containers.is_empty() {
+            let (title, description) = if state.scanned {
+                (
+                    t!("desktop_import.empty", source = state.source.label()),
+                    t!("desktop_import.list.rescan_hint"),
+                )
+            } else {
+                (
+                    t!("desktop_import.list.not_scanned_title"),
+                    t!(
+                        "desktop_import.list.not_scanned",
+                        source = state.source.label()
+                    ),
+                )
+            };
+            outlined_panel(cx)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(empty_state(title, description, cx))
+        } else {
+            self.render_desktop_import_list(unavailable.is_some(), cx)
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_6()
+            .pb_6()
+            .child(toolbar)
+            .child(body)
+    }
+
+    fn render_desktop_import_list(&self, import_unavailable: bool, cx: &mut Context<Self>) -> Div {
+        let state = &self.desktop_import;
+        let busy = state.running || state.scanning;
         let selected = self.selected_desktop_containers();
-        let import_blocked = unavailable.is_some() || selected.is_empty();
+        let import_blocked = import_unavailable || selected.is_empty();
         let query = self.desktop_import_search.read(cx).value().to_string();
-        let groups: Vec<DesktopImportGroup> = desktop_import_groups(&state.containers)
+        let all_groups = desktop_import_groups(&state.containers);
+        let total = all_groups.len();
+        let groups: Vec<DesktopImportGroup> = all_groups
             .into_iter()
             .filter(|group| desktop_group_matches(group, &state.containers, &query))
             .collect();
@@ -860,135 +958,220 @@ impl RuskerApp {
             .cloned()
             .collect();
         let selection_state = desktop_selection_state(&eligible, &state.containers, &state.checked);
-        let selection_disabled = eligible.is_empty() || state.running || state.scanning;
-        let busy = state.running || state.scanning;
+        let selection_disabled = eligible.is_empty() || busy;
+        let select_all = gpui_kit::base::Checkbox::new("check-all-desktop-containers")
+            .state(selection_state)
+            .disabled(selection_disabled)
+            .accessibility_label(t!("desktop_import.select_all").into_owned())
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .when(selection_disabled, |this| this.opacity(0.5))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .border_1()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_color(cx.theme().input)
+                    .bg(cx.theme().input_background())
+                    .when(
+                        selection_state != gpui_kit::base::CheckboxState::Unchecked,
+                        |this| {
+                            this.bg(cx.theme().primary)
+                                .border_color(cx.theme().primary)
+                                .child(
+                                    Icon::new(
+                                        if selection_state
+                                            == gpui_kit::base::CheckboxState::Indeterminate
+                                        {
+                                            IconName::Minus
+                                        } else {
+                                            IconName::Check
+                                        },
+                                    )
+                                    .size(px(12.))
+                                    .text_color(cx.theme().primary_foreground),
+                                )
+                        },
+                    ),
+            )
+            .child(t!("desktop_import.select_all").into_owned())
+            .on_change({
+                let eligible = eligible.clone();
+                let weak = cx.weak_entity();
+                move |next, _, _, cx| {
+                    _ = weak.update(cx, |this, cx| {
+                        if this.desktop_import_running() || this.desktop_import_scanning() {
+                            return;
+                        }
+                        for group in &eligible {
+                            for &index in &group.members {
+                                let id = &this.desktop_import.containers[index].id;
+                                if next == gpui_kit::base::CheckboxState::Checked {
+                                    this.desktop_import.checked.insert(id.clone());
+                                } else {
+                                    this.desktop_import.checked.remove(id);
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .child(select_all)
+            .child(muted(
+                t!(
+                    "desktop_import.list.summary",
+                    shown = groups.len(),
+                    total = total
+                ),
+                cx,
+            ))
+            .child(div().flex_1())
+            .child(
+                div().w(px(280.)).child(
+                    Input::new(&self.desktop_import_search)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small())
+                        .cleanable(true),
+                ),
+            );
+
+        let rows = div()
+            .id("desktop-import-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .when(groups.is_empty(), |this| {
+                this.child(empty_state(
+                    t!("desktop_import.no_match", query = query.trim()),
+                    t!("desktop_import.list.no_match_hint"),
+                    cx,
+                ))
+            })
+            .children(groups.iter().map(|group| {
+                let group_blocked = !desktop_group_importable(group, &blocked);
+                let disabled = group_blocked || busy;
+                // A blocked entry never counts toward the import,
+                // so it is never shown as ticked either.
+                let checked = !group_blocked
+                    && desktop_group_selected(group, &state.containers, &state.checked);
+                let ids: Vec<String> = group
+                    .members
+                    .iter()
+                    .map(|&member| state.containers[member].id.clone())
+                    .collect();
+                let toggle = cx.listener(move |this, checked: &bool, _, cx| {
+                    this.toggle_desktop_containers(&ids, *checked, cx);
+                });
+                match &group.project {
+                    // Compose projects are selected as a unit, so the
+                    // checkbox sits on the project row.
+                    Some(project) => div()
+                        .flex()
+                        .flex_col()
+                        .flex_shrink_0()
+                        .pb_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_4()
+                                .pt_3()
+                                .pb_1()
+                                .child(
+                                    Checkbox::new(("check-desktop-group", group.members[0]))
+                                        .label(
+                                            t!("desktop_import.group.title", project = project)
+                                                .to_string(),
+                                        )
+                                        .checked(checked)
+                                        .disabled(disabled)
+                                        .on_click(toggle),
+                                )
+                                .child(muted(
+                                    t!("desktop_import.group.members", count = group.members.len()),
+                                    cx,
+                                )),
+                        )
+                        .children(
+                            group.members.iter().map(|&index| {
+                                self.desktop_container_row(index, None, cx).pl(px(44.))
+                            }),
+                        ),
+                    None => {
+                        let index = group.members[0];
+                        let checkbox = Checkbox::new(("check-desktop-container", index))
+                            .checked(checked)
+                            .disabled(disabled)
+                            .on_click(toggle);
+                        self.desktop_container_row(index, Some(checkbox), cx)
+                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                    }
+                }
+            }));
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(muted(
+                t!("desktop_import.list.selected", count = selected.len()),
+                cx,
+            ))
+            .child(div().flex_1())
+            .child(
+                button("import-desktop-containers")
+                    .primary()
+                    .icon(AssetIcon::Import)
+                    .label(t!(
+                        "desktop_import.action.import_selected",
+                        count = selected.len()
+                    ))
+                    .disabled(import_blocked)
+                    .pointer(!import_blocked)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.confirm_desktop_import(window, cx)),
+                    ),
+            );
+
         div()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_4()
-            .child(div().flex().flex_wrap().items_center().gap_3()
-                .child(muted(t!("desktop_import.source_label"), cx))
-                .children([DesktopImportSource::DockerDesktop, DesktopImportSource::RancherDesktop].into_iter().enumerate().map(|(index, source)| {
-                    let selected = source == state.source;
-                    button(("desktop-import-source", index))
-                        .when(selected, |this| this.primary())
-                        .when(!selected, |this| this.outline())
-                        .label(source.label())
-                        .disabled(self.desktop_import_conflict())
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_desktop_source(source, cx)))
-                })))
-            .child(muted(desktop_source_hint(state.source), cx))
-            .child(div().flex().flex_wrap().items_center().gap_3()
-                .child(button("scan-desktop-containers")
-                    .outline()
-                    .icon(IconName::RefreshCw)
-                    .loading(state.scanning)
-                    .label(if state.scanning {
-                        t!("desktop_import.progress.reading", source = state.source.label()).into_owned()
-                    } else {
-                        t!("desktop_import.action.scan", source = state.source.label()).into_owned()
-                    })
-                    .disabled(scan_blocked)
-                    .pointer(!scan_blocked)
-                    .on_click(cx.listener(|this, _, window, cx| this.scan_desktop_containers(window, cx))))
-                .child(button("import-desktop-containers")
-                    .primary()
-                    .label(t!("desktop_import.action.import_selected", count = selected.len()))
-                    .disabled(import_blocked)
-                    .pointer(!import_blocked)
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm_desktop_import(window, cx)))))
-            // While scanning or importing, the button and the progress dialog
-            // already say so; the generic "busy" reason would only repeat it.
-            .when_some(unavailable.filter(|_| !busy), |this, reason| this.child(muted(reason, cx)))
-            .when(state.scanned && state.containers.is_empty(), |this| {
-                this.child(muted(t!("desktop_import.empty", source = state.source.label()), cx))
-            })
-            .when(!state.containers.is_empty(), |this| {
-                this.child(div().flex().flex_col().gap_3()
-                    .child(div().w(px(320.)).child(
-                        Input::new(&self.desktop_import_search)
-                            .prefix(Icon::new(IconName::Search).small())
-                            .cleanable(true),
-                    ))
-                    .when(groups.is_empty(), |this| {
-                        this.child(muted(t!("desktop_import.no_match", query = query.trim()), cx))
-                    })
-                    .child(gpui_kit::base::Checkbox::new("check-all-desktop-containers")
-                        .state(selection_state)
-                        .disabled(selection_disabled)
-                        .accessibility_label(t!("desktop_import.select_all").into_owned())
-                        .flex().items_center().gap_2().text_sm()
-                        .when(selection_disabled, |this| this.opacity(0.5))
-                        .child(div().size(px(16.)).flex_shrink_0().border_1().rounded(px(4.))
-                            .flex().items_center().justify_center()
-                            .border_color(cx.theme().input)
-                            .bg(cx.theme().input_background())
-                            .when(selection_state != gpui_kit::base::CheckboxState::Unchecked, |this| {
-                                this.bg(cx.theme().primary).border_color(cx.theme().primary)
-                                    .child(gpui_kit::component::Icon::new(if selection_state == gpui_kit::base::CheckboxState::Indeterminate {
-                                        IconName::Minus
-                                    } else {
-                                        IconName::Check
-                                    }).size(px(12.)).text_color(cx.theme().primary_foreground))
-                            }))
-                        .child(t!("desktop_import.select_all").into_owned())
-                        .on_change({
-                            let weak = cx.weak_entity();
-                            move |next, _, _, cx| {
-                                _ = weak.update(cx, |this, cx| {
-                                    if this.desktop_import_running() || this.desktop_import_scanning() {
-                                        return;
-                                    }
-                                    for group in &eligible {
-                                        for &index in &group.members {
-                                            let id = &this.desktop_import.containers[index].id;
-                                            if next == gpui_kit::base::CheckboxState::Checked {
-                                                this.desktop_import.checked.insert(id.clone());
-                                            } else {
-                                                this.desktop_import.checked.remove(id);
-                                            }
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }))
-                    .child(div().flex().flex_col().gap_3()
-                        .children(groups.iter().map(|group| {
-                            let group_blocked = !desktop_group_importable(group, &blocked);
-                            let disabled = group_blocked || busy;
-                            // A blocked entry never counts toward the import,
-                            // so it is never shown as ticked either.
-                            let checked = !group_blocked
-                                && desktop_group_selected(group, &state.containers, &state.checked);
-                            let ids: Vec<String> = group.members.iter().map(|&member| state.containers[member].id.clone()).collect();
-                            let toggle = cx.listener(move |this, checked: &bool, _, cx| {
-                                this.toggle_desktop_containers(&ids, *checked, cx);
-                            });
-                            match &group.project {
-                                // Compose projects are selected as a unit, so
-                                // the checkbox sits on the project row.
-                                Some(project) => div().flex().flex_col().gap_2()
-                                    .child(Checkbox::new(("check-desktop-group", group.members[0]))
-                                        .label(t!("desktop_import.group.title", project = project).to_string())
-                                        .checked(checked)
-                                        .disabled(disabled)
-                                        .on_click(toggle))
-                                    .children(group.members.iter().map(|&index| {
-                                        self.desktop_container_card(index, None, cx).ml_6()
-                                    })),
-                                None => {
-                                    let index = group.members[0];
-                                    let checkbox = Checkbox::new(("check-desktop-container", index))
-                                        .label(state.containers[index].name.clone())
-                                        .checked(checked)
-                                        .disabled(disabled)
-                                        .on_click(toggle);
-                                    self.desktop_container_card(index, Some(checkbox), cx)
-                                }
-                            }
-                        }))))
-            })
+            .child(
+                outlined_panel(cx)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(rows),
+            )
+            .child(footer)
     }
 
     fn toggle_desktop_containers(&mut self, ids: &[String], checked: bool, cx: &mut Context<Self>) {
@@ -1005,9 +1188,10 @@ impl RuskerApp {
         cx.notify();
     }
 
-    /// One source container: its checkbox (standalone containers) or plain
-    /// name (Compose members, selected through the project row), then details.
-    fn desktop_container_card(
+    /// One source container on two lines: checkbox (standalone containers
+    /// only; Compose members are selected through the project row) and name,
+    /// then service, image, state and short source ID; plus the reason when blocked.
+    fn desktop_container_row(
         &self,
         index: usize,
         checkbox: Option<Checkbox>,
@@ -1015,45 +1199,52 @@ impl RuskerApp {
     ) -> Div {
         let container = &self.desktop_import.containers[index];
         let reason = self.desktop_container_blocked(container);
+        let name = container.name.trim_start_matches('/').to_owned();
+        let mut meta = Vec::new();
+        if let Some(service) = &container.compose_service {
+            meta.push(t!("desktop_import.container.service", service = service).into_owned());
+        }
+        meta.push(
+            t!(
+                "desktop_import.container.meta",
+                image = container.image,
+                state = container.state
+            )
+            .into_owned(),
+        );
+        let short_id: String = container.id.chars().take(12).collect();
+        meta.push(t!("desktop_import.container.source_id", id = short_id).into_owned());
         div()
-            .p_3()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md()
+            .px_4()
+            .py_1()
             .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_2()
-            .map(|this| match checkbox {
-                Some(checkbox) => this.child(checkbox),
-                None => this.child(div().text_sm().font_medium().child(container.name.clone())),
+            .items_start()
+            .gap_3()
+            .when_some(checkbox, |this, checkbox| {
+                this.child(div().pt(px(2.)).child(checkbox))
             })
-            .when_some(container.compose_service.clone(), |this, service| {
-                this.child(muted(
-                    t!("desktop_import.container.service", service = service),
-                    cx,
-                ))
-            })
-            .child(muted(
-                t!(
-                    "desktop_import.container.meta",
-                    image = container.image,
-                    state = container.state
-                ),
-                cx,
-            ))
-            .child(muted(
-                t!("desktop_import.container.source_id", id = container.id),
-                cx,
-            ))
-            .when_some(reason, |this, reason| {
-                this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().warning)
-                        .child(t!("desktop_import.container.blocked", reason = reason).to_string()),
-                )
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(div().text_sm().font_medium().child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(meta.join(" · ")),
+                    )
+                    .when_some(reason, |this, reason| {
+                        this.child(div().text_xs().text_color(cx.theme().warning).child(
+                            t!("desktop_import.container.blocked", reason = reason).to_string(),
+                        ))
+                    }),
+            )
     }
 }
 
